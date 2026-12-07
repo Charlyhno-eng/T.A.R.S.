@@ -1,0 +1,69 @@
+#!/bin/sh
+set -eu
+
+bundle=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+data=${XDG_DATA_HOME:-"$HOME/.local/share"}
+config=${XDG_CONFIG_HOME:-"$HOME/.config"}
+app="$data/tars"
+launcher="$data/applications/tars.desktop"
+autostart="$config/autostart/tars.desktop"
+
+# Exec has its own quoting rules on top of the desktop file's string escaping.
+executable=$(printf '%s' "$app/tars" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')
+
+remove_legacy_autostart() {
+    if [ -f "$autostart" ] && grep -Fxq "Exec=\"$executable\" --background" "$autostart"; then
+        rm -- "$autostart"
+    fi
+}
+
+if [ "$#" -eq 1 ] && [ "$1" = "--uninstall" ]; then
+    remove_legacy_autostart
+    rm -f -- "$launcher" "$app/tars" "$app/bin/llama-server" "$app/tars-mascot.png" \
+        "$app/LICENSE" "$app/LICENSE.llama.cpp" "$app/install.sh"
+    rmdir -- "$app/bin" "$app" 2>/dev/null || true
+    printf 'T.A.R.S. has been uninstalled. Downloaded models are kept.\n'
+    exit 0
+fi
+
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ ! -d "$1" ]; }; then
+    printf 'Usage: %s [models-directory | --uninstall]\n' "$0" >&2
+    exit 1
+fi
+
+if [ "$#" -eq 1 ]; then
+    models=$(CDPATH= cd -- "$1" && pwd -P)
+    if [ -e "$app/models" ] || [ -L "$app/models" ]; then
+        if [ "$(realpath -- "$app/models")" != "$models" ]; then
+            printf 'T.A.R.S. already uses %s.\n' "$app/models" >&2
+            exit 1
+        fi
+    else
+        mkdir -p -- "$app"
+        ln -s -- "$models" "$app/models"
+    fi
+fi
+
+install -Dm755 -- "$bundle/tars" "$app/tars"
+install -Dm755 -- "$bundle/bin/llama-server" "$app/bin/llama-server"
+install -Dm644 -- "$bundle/tars-mascot.png" "$app/tars-mascot.png"
+install -Dm644 -- "$bundle/LICENSE" "$app/LICENSE"
+install -Dm644 -- "$bundle/LICENSE.llama.cpp" "$app/LICENSE.llama.cpp"
+install -Dm755 -- "$bundle/install.sh" "$app/install.sh"
+mkdir -p -- "$data/applications"
+
+icon=$(printf '%s' "$app/tars-mascot.png" | sed 's/\\/\\\\/g')
+cat > "$launcher" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=T.A.R.S.
+Comment=Assistant vocal local en français
+Exec="$executable" --tray
+Icon=$icon
+Terminal=false
+Categories=Utility;
+Keywords=TARS;assistant;voix;
+StartupWMClass=tars
+DESKTOP
+remove_legacy_autostart
+printf 'T.A.R.S. is installed. Open it from your application menu.\n'

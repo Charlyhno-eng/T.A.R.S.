@@ -1,24 +1,10 @@
 # T.A.R.S.
 
-T.A.R.S. is a personal voice assistant and extensible Jarvis-style foundation, built with Python 3.12, PySide6 and QML.
+Assistant vocal local pour Linux X11, écrit en C++17 avec Qt Widgets, en français par défaut et disponible en anglais. Maintenir Ctrl+Tab enregistre le micro et relâcher le raccourci lance la transcription et joue une phrase d’attente. La fenêtre fournit le téléchargement, les paramètres et l’état de l’assistant.
 
-## Capabilities
-
-- Hold-to-talk uses local Parakeet TDT 0.6B v3 and streams concise GLM 5.3 Flash replies through the Z.AI API. Local TTS starts on a complete opening sentence in French or a short fragment in English while GLM continues, then follows sentence boundaries. Piper is the default speech engine; Pocket TTS is also supported and included in exports.
-- English and French are supported, and language selection persists. French Piper uses Siwis medium (`fr_FR-siwis-medium`); all STT/TTS resources download from the interface into user data and work offline after installation. Voice models are not stored in the repository or application bundle. GLM requires internet and a Z.AI API key.
-- The frameless, responsive interface has animated listening/processing/speaking states, saved window or full-screen startup settings, and a latest-exchange panel. Settings manage models, language, API credentials and application export.
-- A saved global hold-to-talk shortcut and tray operation are supported on Linux X11, Windows and macOS. Without a tray, closing quits.
-
-## Structure and workflow
-
-- `src/core` contains services, settings, audio and desktop integration; `src/providers/{stt,tts,llm}` contains provider implementations and adapters; `src/ui` contains the QML interface.
-- Manage dependencies with `uv` and `pyproject.toml`. Run with `uv run python src/app.py`; run tests with `uv run --project . --directory src python -m unittest discover -s ../tests`.
-- Settings and the private Z.AI key live in `~/.tars/config`; voice resources live in `~/.tars/{stt,tts}`. `TARS_DATA_DIR` overrides this root; `core/paths.py` resolves bundled assets and OS temporary files.
-- Local models stay warm through a conversation, then unload after 120 seconds idle (30 when hidden/minimized). Recording and reopening prewarm validated models; Parakeet reuses its disk extraction until shutdown. TTS bounds queued audio without changing provider chunk boundaries.
-- Build on each target OS/architecture with `uv run --group build python scripts/build_app.py`. Linux install: `uv run python scripts/install_linux.py --clean-dist`.
-- Exports follow runtime imports; preserve analyzed NeMo sources for TorchScript, Hydra plugins, voice configurations and phonemizer data.
-
-## Working rules
-
-- Follow existing conventions and keep changes within the requested scope.
-- Keep this file concise; update it when durable project architecture or capabilities change.
+- `src/main.cpp` relie l’interface à la zone de notification, à PulseAudio pour la capture et la lecture, et à llama.cpp sur la boucle locale. LFM3-Omni-2B transcrit la question, formule la réponse et la lit avec la voix `male`. Chaque segment audio est mis en mémoire avant sa lecture, qui peut se dérouler en parallèle de la synthèse du segment suivant. Les fichiers `assets/waiting-*.f32le` contiennent les phrases d’attente par défaut préenregistrées avec cette voix. Les phrases personnalisées sont synthétisées hors conversation et mises en cache localement.
+- `src/interface.cpp` compose la fenêtre Qt autour du robot `assets/tars-mascot.png`, affiche les états de l’assistant et enregistre la langue et la phrase d’attente avec QSettings. `assets/tars-banner.png` illustre le README.
+- `src/shortcut.cpp` implémente le raccourci global X11. `src/model.cpp` télécharge et vérifie les deux GGUF officiels de LFM3-Omni-2B sous `models/`. Git ignore les modèles.
+- Compiler via `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release`, puis `cmake --build build --target tars --parallel 4`. Lancer `./build/tars`.
+- Exporter via `cpack --config build/CPackConfig.cmake -B build`. Le script `packaging/install.sh` installe ou désinstalle le lanceur utilisateur. La zone de notification s’active au lancement avec `--tray`.
+- Conserver les visuels dans `assets/` et mettre à jour ce fichier lorsque l’architecture ou les capacités changent.
