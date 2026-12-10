@@ -3,6 +3,8 @@
 #include <QFileInfo>
 #include <QNetworkReply>
 
+#include <array>
+
 namespace {
 struct Artifact {
     const char *name;
@@ -28,6 +30,7 @@ bool present(const QString &path, const Artifact &artifact)
 }
 
 Model::Model(QString directory) : directory_(std::move(directory)) {}
+Model::~Model() { cancel(); }
 
 QString Model::weights() const { return directory_ + '/' + artifacts[0].name; }
 QString Model::projector() const { return directory_ + '/' + artifacts[1].name; }
@@ -37,10 +40,35 @@ bool Model::installed() const
     return present(weights(), artifacts[0]) && present(projector(), artifacts[1]);
 }
 
-void Model::download()
+void Model::download(Language language)
 {
+    if (reply_) {
+        return;
+    }
+    language_ = language;
     index_ = 0;
+    lastPercent_ = -1;
     next();
+}
+
+void Model::cancel()
+{
+    if (reply_) {
+        auto *reply = reply_;
+        reply_ = nullptr;
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+        file_.reset();
+    }
+    releaseNetwork();
+}
+
+void Model::releaseNetwork()
+{
+    if (network_) {
+        network_.release()->deleteLater();
+    }
 }
 
 void Model::next()
@@ -49,6 +77,7 @@ void Model::next()
         ++index_;
     }
     if (index_ == 2) {
+        releaseNetwork();
         finished({});
         return;
     }
@@ -58,6 +87,7 @@ void Model::next()
     if (!file_->open(QIODevice::WriteOnly)) {
         const auto error = file_->errorString();
         file_.reset();
+        releaseNetwork();
         finished(error);
         return;
     }
@@ -66,16 +96,29 @@ void Model::next()
     writeError_ = false;
     QNetworkRequest request(QUrl(QString(origin) + artifact.name + "?download=true"));
     request.setTransferTimeout(30000);
-    auto *reply = network_.get(request);
+    if (!network_) {
+        network_ = std::make_unique<QNetworkAccessManager>(this);
+    }
+    auto *reply = network_->get(request);
+    reply_ = reply;
+    reply->setReadBufferSize(512 * 1024);
     const auto consume = [this, reply, artifact] {
-        const QByteArray data = reply->readAll();
-        if (file_->size() + data.size() > artifact.size || file_->write(data) != data.size()) {
-            writeError_ = true;
-            return false;
+        std::array<char, 64 * 1024> buffer;
+        while (reply->bytesAvailable()) {
+            const auto count = reply->read(buffer.data(), buffer.size());
+            if (count <= 0 || file_->pos() + count > artifact.size ||
+                file_->write(buffer.data(), count) != count) {
+                writeError_ = true;
+                return false;
+            }
+            hash_.addData(QByteArrayView(buffer.data(), count));
         }
-        hash_.addData(data);
         const qint64 previous = index_ == 0 ? 0 : artifacts[0].size;
-        progress(int((previous + file_->size()) * 100 / totalSize));
+        const int percent = int((previous + file_->pos()) * 100 / totalSize);
+        if (percent != lastPercent_) {
+            lastPercent_ = percent;
+            progress(percent);
+        }
         return true;
     };
     connect(reply, &QNetworkReply::readyRead, this, [reply, consume] {
@@ -84,20 +127,24 @@ void Model::next()
         }
     });
     connect(reply, &QNetworkReply::finished, this, [this, reply, artifact, consume] {
+        const auto copy = [this](const char *fr, const char *en) { return localized(language_, fr, en); };
         QString error;
         if (writeError_) {
-            error = "Écriture du modèle impossible.";
+            error = copy("Écriture du modèle impossible.", "Could not write the model.");
         } else if (reply->error() != QNetworkReply::NoError) {
             error = reply->errorString();
         } else if (!consume() || file_->size() != artifact.size ||
                    hash_.result().toHex() != artifact.sha256) {
-            error = "Le fichier reçu ne correspond pas au modèle officiel.";
+            error = copy("Le fichier reçu ne correspond pas au modèle officiel.",
+                         "The downloaded file does not match the official model.");
         } else if (!file_->commit()) {
             error = file_->errorString();
         }
+        reply_ = nullptr;
         reply->deleteLater();
         file_.reset();
         if (!error.isEmpty()) {
+            releaseNetwork();
             finished(error);
             return;
         }

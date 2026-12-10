@@ -1,5 +1,7 @@
 #include "interface.h"
 
+#include <QPlainTextEdit>
+
 #include <QButtonGroup>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -7,6 +9,8 @@
 #include <QLineEdit>
 #include <QPainter>
 #include <QRadioButton>
+#include <QShortcut>
+#include <QTextCursor>
 #include <QVBoxLayout>
 
 #include <array>
@@ -31,12 +35,12 @@ constexpr auto interfaceStyle = R"(
         background: #202c3d; color: #e2effd; border: 1px solid #3b506b;
         border-radius: 6px; padding: 3px 9px; font-size: 13px; font-weight: 600;
     }
-    QPushButton, QLineEdit {
+    QPushButton, QLineEdit, QPlainTextEdit {
         background: #172131; color: #eef4fc; border: 1px solid #354660;
         border-radius: 8px; padding: 8px 12px; font-size: 13px;
     }
     QPushButton:hover { background: #203047; }
-    QPushButton:focus, QLineEdit:focus { border-color: #9de3ff; }
+    QPushButton:focus, QLineEdit:focus, QPlainTextEdit:focus { border-color: #9de3ff; }
     QLineEdit { padding: 10px; selection-background-color: #2c5e7d; }
     QRadioButton { spacing: 8px; padding: 4px; }
     QRadioButton::indicator {
@@ -44,11 +48,11 @@ constexpr auto interfaceStyle = R"(
         border-radius: 7px; background: #172131;
     }
     QRadioButton::indicator:checked { background: #9de3ff; border: 2px solid #4d758f; }
-    QPushButton#download, QPushButton#saveSettings {
+    QPushButton[primary="true"], QPushButton#saveSettings {
         background: #9de3ff; color: #0b2433; border-color: #9de3ff; font-weight: 700;
     }
-    QPushButton#download:hover, QPushButton#saveSettings:hover { background: #c0efff; }
-    QPushButton#download:focus, QPushButton#saveSettings:focus { border-color: #ffffff; }
+    QPushButton[primary="true"]:hover, QPushButton#saveSettings:hover { background: #c0efff; }
+    QPushButton[primary="true"]:focus, QPushButton#saveSettings:focus { border-color: #ffffff; }
     QProgressBar#progress { background: #263a52; border: none; border-radius: 4px; }
     QProgressBar#progress::chunk { background: #9de3ff; border-radius: 4px; }
 )";
@@ -71,14 +75,31 @@ public:
 
     void setAccent(const QColor &accent)
     {
-        accent_ = accent;
-        update();
+        if (accent_ != accent) {
+            accent_ = accent;
+            rendered_ = QPixmap();
+            update();
+        }
     }
 
 protected:
     void paintEvent(QPaintEvent *) override
     {
-        QPainter painter(this);
+        const qreal dpr = devicePixelRatioF();
+        const QSize pixels = size() * dpr;
+        if (rendered_.size() != pixels || rendered_.devicePixelRatio() != dpr) {
+            rendered_ = QPixmap(pixels);
+            rendered_.setDevicePixelRatio(dpr);
+            rendered_.fill(Qt::transparent);
+            QPainter painter(&rendered_);
+            draw(painter);
+        }
+        QPainter(this).drawPixmap(0, 0, rendered_);
+    }
+
+private:
+    void draw(QPainter &painter)
+    {
         painter.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
         painter.setPen(QColor(132, 175, 216, 32));
         auto grid = rect().adjusted(16, 16, -16, -16);
@@ -132,7 +153,7 @@ protected:
                            image_, image_.rect());
     }
 
-private:
+    QPixmap rendered_;
     const QPixmap image_{":/assets/tars-mascot.png"};
     QColor accent_{"#91ddff"};
 };
@@ -162,7 +183,22 @@ AssistantView::AssistantView(QWidget *parent) : QWidget(parent), mascot_(new Mas
     connect(&settingsButton_, &QPushButton::clicked, this, &AssistantView::openSettings);
     header->addWidget(&settingsButton_, 0, Qt::AlignVCenter);
     layout->addLayout(header);
-    layout->addWidget(mascot_, 1);
+    content_.addWidget(mascot_);
+    layout->addWidget(&content_, 1);
+    exchangeButton_.setCursor(Qt::PointingHandCursor);
+    exchangeButton_.setCheckable(true);
+    exchangeButton_.hide();
+    connect(&exchangeButton_, &QPushButton::toggled, this, [this](bool show) {
+        if (show && !exchangeText_) {
+            exchangeText_ = new QPlainTextEdit;
+            exchangeText_->setReadOnly(true);
+            exchangeText_->setMinimumHeight(190);
+            content_.addWidget(exchangeText_);
+        }
+        content_.setCurrentWidget(show ? static_cast<QWidget *>(exchangeText_) : mascot_);
+        updateExchange();
+    });
+    layout->addWidget(&exchangeButton_, 0, Qt::AlignRight);
 
     auto *card = new QFrame(this);
     card->setObjectName("statusCard");
@@ -232,9 +268,28 @@ AssistantView::AssistantView(QWidget *parent) : QWidget(parent), mascot_(new Mas
     transfer->addWidget(&percent_);
     actions->addWidget(&transfer_);
 
-    download_.setObjectName("download");
-    download_.setCursor(Qt::PointingHandCursor);
+    for (auto *button : {&download_, &restart_, &talk_}) {
+        button->setProperty("primary", true);
+    }
+    for (auto *button : {&download_, &cancelDownload_, &restart_, &talk_, &cancel_}) {
+        button->setCursor(Qt::PointingHandCursor);
+    }
     actions->addWidget(&download_);
+    actions->addWidget(&cancelDownload_);
+    actions->addWidget(&restart_);
+    auto *controls = new QHBoxLayout(&controls_);
+    controls->setContentsMargins(0, 0, 0, 0);
+    controls->addWidget(&talk_, 1);
+    controls->addWidget(&cancel_, 1);
+    actions->addWidget(&controls_);
+    auto *cancelShortcut = new QShortcut(Qt::Key_Escape, this);
+    connect(cancelShortcut, &QShortcut::activated, this, [this] {
+        if (cancel_.isVisible()) {
+            cancel_.click();
+        } else if (cancelDownload_.isVisible()) {
+            cancelDownload_.click();
+        }
+    });
     layout->addWidget(card);
     updateLanguage();
 }
@@ -333,6 +388,7 @@ void AssistantView::openSettings()
             settings_.setValue(key, value);
         }
     }
+    settings_.sync();
     updateLanguage();
     if (preferencesChanged) {
         preferencesChanged();
@@ -345,7 +401,37 @@ void AssistantView::updateLanguage()
     settingsButton_.setText(localized(language_, "Paramètres", "Settings"));
     mascot_->setAccessibleName(localized(language_, "Mascotte de T.A.R.S.", "T.A.R.S. mascot"));
     progress_.setAccessibleName(localized(language_, "Progression du téléchargement", "Download progress"));
-    showStatus(status_, statusDetail_, canRetryWithShortcut_);
+    updateExchange();
+    showStatus(status_, statusDetail_, engineAvailable_);
+}
+
+void AssistantView::setShortcutAvailable(bool available)
+{
+    shortcutAvailable_ = available;
+    showStatus(status_, statusDetail_, engineAvailable_);
+}
+
+void AssistantView::setExchange(const QString &question, const QString &answer)
+{
+    question_ = question;
+    answer_ = answer;
+    exchangeButton_.show();
+    updateExchange();
+}
+
+void AssistantView::updateExchange()
+{
+    const auto copy = [this](const char *fr, const char *en) { return localized(language_, fr, en); };
+    exchangeButton_.setText(exchangeButton_.isChecked() ? copy("Voir la mascotte", "Show mascot")
+                                                       : copy("Voir le dernier échange", "Show last exchange"));
+    if (exchangeText_ && !answer_.isEmpty()) {
+        exchangeText_->setAccessibleName(copy("Dernier échange", "Last exchange"));
+        const auto text = copy("Question", "Question") + "\n" + question_ + "\n\n" +
+            copy("Réponse", "Answer") + "\n" + answer_;
+        if (exchangeText_->toPlainText() != text) {
+            exchangeText_->setPlainText(text);
+        }
+    }
 }
 
 void AssistantView::setDownloadProgress(int percent)
@@ -354,11 +440,11 @@ void AssistantView::setDownloadProgress(int percent)
     percent_.setText(QString::number(percent) + " %");
 }
 
-void AssistantView::showStatus(Status status, const QString &detail, bool canRetryWithShortcut)
+void AssistantView::showStatus(Status status, const QString &detail, bool engineAvailable)
 {
     status_ = status;
     statusDetail_ = detail;
-    canRetryWithShortcut_ = canRetryWithShortcut;
+    engineAvailable_ = engineAvailable;
     const auto copy = [this](const char *fr, const char *en) { return localized(language_, fr, en); };
     QString title;
     QString description = detail;
@@ -384,13 +470,17 @@ void AssistantView::showStatus(Status status, const QString &detail, bool canRet
         break;
     case Status::Ready:
         title = copy("Prêt à vous écouter", "Ready to listen");
-        description = copy("Relâchez le raccourci pour envoyer votre question.",
-                           "Release the shortcut to send your question.");
+        if (!shortcutAvailable_) {
+            description = copy("Le raccourci Ctrl+Tab est indisponible dans cette session.",
+                               "The Ctrl+Tab shortcut is unavailable in this session.");
+        }
         accent = QColor("#82e9ca");
         showShortcut = true;
         break;
     case Status::Listening:
         title = copy("Micro ouvert", "Microphone on");
+        description = copy("L’enregistrement dure jusqu’à 30 secondes.",
+                           "Recordings last up to 30 seconds.");
         accent = QColor("#ffba8d");
         showShortcut = true;
         break;
@@ -400,6 +490,9 @@ void AssistantView::showStatus(Status status, const QString &detail, bool canRet
     case Status::Answering:
         title = copy("Réponse en préparation", "Preparing a response");
         break;
+    case Status::Synthesizing:
+        title = copy("Voix en préparation", "Preparing the audio");
+        break;
     case Status::Speaking:
         title = copy("Lecture de la réponse", "Speaking");
         accent = QColor("#c4b1ff");
@@ -407,7 +500,7 @@ void AssistantView::showStatus(Status status, const QString &detail, bool canRet
     case Status::Error:
         title = copy("T.A.R.S. a rencontré un problème", "T.A.R.S. ran into a problem");
         accent = QColor("#ffaaa2");
-        showShortcut = canRetryWithShortcut;
+        showShortcut = engineAvailable;
         break;
     }
 
@@ -421,10 +514,26 @@ void AssistantView::showStatus(Status status, const QString &detail, bool canRet
     const bool downloading = status == Status::Downloading;
     shortcutLabel_.setText(status == Status::Listening ? copy("Relâcher pour envoyer", "Release to send")
                                                       : copy("Maintenir pour parler", "Hold to speak"));
-    shortcut_.setVisible(showShortcut);
+    shortcut_.setVisible(showShortcut && shortcutAvailable_);
     download_.setText(status == Status::DownloadFailed ? copy("Réessayer le téléchargement", "Retry download")
                                                       : copy("Télécharger le modèle", "Download the model"));
     download_.setVisible(canDownload);
     transfer_.setVisible(downloading);
-    actions_.setVisible(showShortcut || canDownload || downloading);
+    cancelDownload_.setText(copy("Annuler le téléchargement", "Cancel download"));
+    cancelDownload_.setVisible(downloading);
+
+    const bool canRestart = status == Status::Error && !engineAvailable;
+    restart_.setText(copy("Redémarrer le moteur", "Restart engine"));
+    restart_.setVisible(canRestart);
+
+    const bool canTalk = status == Status::Ready || status == Status::Listening ||
+        (status == Status::Error && engineAvailable);
+    const bool canCancel = status == Status::Listening || status == Status::Transcribing ||
+        status == Status::Answering || status == Status::Synthesizing || status == Status::Speaking;
+    talk_.setText(status == Status::Listening ? copy("Envoyer", "Send") : copy("Parler", "Speak"));
+    cancel_.setText(copy("Annuler", "Cancel"));
+    talk_.setVisible(canTalk);
+    cancel_.setVisible(canCancel);
+    controls_.setVisible(canTalk || canCancel);
+    actions_.setVisible(canDownload || downloading || canRestart || canTalk || canCancel);
 }

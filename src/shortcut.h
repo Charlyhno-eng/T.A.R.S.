@@ -19,4 +19,5 @@ private:
     struct Connection;
     std::unique_ptr<Connection> x_;
     QTimer releaseCheck_;
+    bool active_ = false;
 };

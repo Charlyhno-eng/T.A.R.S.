@@ -16,6 +16,5 @@ inline QString localized(Language language, const char *french, const char *engl
 
 inline QString defaultWaitingPhrase(Language language)
 {
-    return localized(language, "Je réfléchis, je te réponds dans un instant.",
-                     "Let me think. I'll get back to you in a moment.");
+    return localized(language, "Je réfléchis.", "Let me think.");
 }

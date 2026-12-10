@@ -1,41 +1,54 @@
 #pragma once
 
 #include "language.h"
+#include "status.h"
 
 #include <QLabel>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QSettings>
+#include <QStackedWidget>
 #include <QWidget>
 
 #include <functional>
 
 class Mascot;
+class QPlainTextEdit;
 
 class AssistantView : public QWidget {
 public:
-    enum class Status { Setup, Downloading, DownloadFailed, Loading, Ready,
-                        Listening, Transcribing, Answering, Speaking, Error };
-
     explicit AssistantView(QWidget *parent = nullptr);
 
     QPushButton *downloadButton() { return &download_; }
+    QPushButton *restartButton() { return &restart_; }
+    QPushButton *talkButton() { return &talk_; }
+    QPushButton *cancelDownloadButton() { return &cancelDownload_; }
+    QPushButton *cancelButton() { return &cancel_; }
+    QString statusTitle() const { return title_.text(); }
     Language language() const { return language_; }
     QString waitingPhrase(Language language) const;
     std::function<void()> preferencesChanged;
+    void setShortcutAvailable(bool available);
+    void setExchange(const QString &question, const QString &answer);
     void setDownloadProgress(int percent);
-    void showStatus(Status status, const QString &detail = {}, bool canRetryWithShortcut = false);
+    void showStatus(Status status, const QString &detail = {}, bool engineAvailable = false);
 
 private:
     void openSettings();
     void updateLanguage();
+    void updateExchange();
 
     QSettings settings_{"T.A.R.S.", "tars"};
     Language language_ = Language::French;
     Status status_ = Status::Setup;
     QString statusDetail_;
-    bool canRetryWithShortcut_ = false;
+    bool engineAvailable_ = false;
+    bool shortcutAvailable_ = false;
     Mascot *mascot_;
+    QStackedWidget content_;
+    QPlainTextEdit *exchangeText_ = nullptr;
+    QPushButton exchangeButton_;
+    QString question_, answer_;
     QLabel subtitle_;
     QPushButton settingsButton_;
     QLabel indicator_;
@@ -47,5 +60,8 @@ private:
     QWidget transfer_;
     QProgressBar progress_;
     QLabel percent_;
-    QPushButton download_;
+    QPushButton download_, cancelDownload_;
+    QPushButton restart_;
+    QWidget controls_;
+    QPushButton talk_, cancel_;
 };
