@@ -26,7 +26,7 @@
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(json_object, json_object_put)
 
-enum { ENGINE_IDLE_MS = 60000, REQUEST_TIMEOUT_MS = 120000,
+enum { ENGINE_IDLE_MS = 120000, REQUEST_TIMEOUT_MS = 120000,
        ASR_STEP_BYTES = INPUT_RATE * 2 * 320 / 1000,
        ASR_LOOKAHEAD_BYTES = INPUT_RATE * 2 * 15 / 1000,
        PCM_BYTES_PER_MS = OUTPUT_RATE * 4 / 1000,
@@ -40,6 +40,7 @@ typedef struct {
     Process window, menu, engine;
     Tray *tray;
     Shortcut *shortcut;
+    char *shortcut_name;
     Model *model;
     Audio *audio;
     SoupSession *network;
@@ -48,7 +49,7 @@ typedef struct {
     Status status;
     Phase phase;
     gboolean tray_requested, english, request_english, shortcut_recording;
-    gboolean engine_failed, restarting, stopping, engine_available;
+    gboolean engine_failed, restarting, stopping, engine_available, capturing_shortcut;
     gboolean prefill_attempted, first_segment, answer_ended, playing_answer;
     gboolean answer_cached, prefill_english;
     guint recording_timer, idle_timer, startup_timer, timeout;
@@ -124,12 +125,18 @@ static void publish_rate(Assistant *app)
     window_send(app, "{\"tokensPerSecond\":%s}\n", g_ascii_dtostr(rate, sizeof rate, app->rate));
 }
 
-static void reload_preferences(Assistant *app)
+static GKeyFile *read_preferences(void)
 {
     // Read the same INI file as the Qt window.
     g_autofree char *path = g_build_filename(g_get_user_config_dir(), "T.A.R.S.", "tars.conf", NULL);
-    g_autoptr(GKeyFile) preferences = g_key_file_new();
+    GKeyFile *preferences = g_key_file_new();
     g_key_file_load_from_file(preferences, path, G_KEY_FILE_NONE, NULL);
+    return preferences;
+}
+
+static void reload_preferences(Assistant *app)
+{
+    g_autoptr(GKeyFile) preferences = read_preferences();
     g_autofree char *language = g_key_file_get_string(preferences, "General", "language", NULL);
     app->english = g_strcmp0(language, "en") == 0;
 }
@@ -416,10 +423,14 @@ static void record(Assistant *app, gboolean from_shortcut)
 static void shortcut_event(gboolean pressed, gpointer data)
 {
     Assistant *app = data;
-    if (pressed)
-        record(app, TRUE);
-    else if (app->shortcut_recording)
+    if (pressed) {
+        if (app->phase == TRANSCRIBING || app->phase == RESPONDING || app->phase == PLAYING)
+            reset(app, NULL);
+        else
+            record(app, TRUE);
+    } else if (app->shortcut_recording) {
         stop_recording(app);
+    }
 }
 
 static gboolean receive_answer(SoupMessage *message, const guint8 *bytes, gsize size, gpointer data)
@@ -733,12 +744,44 @@ static void download_done(const char *error, gpointer data)
     status(data, error ? STATUS_DOWNLOAD_FAILED : STATUS_READY, error, FALSE);
 }
 
+static void publish_shortcut(Assistant *app)
+{
+    g_autofree char *name = json_quote(app->shortcut_name);
+    window_send(app, "{\"shortcut\":%s,\"shortcutName\":%s}\n",
+                json_boolean(app->shortcut != NULL), name);
+}
+
+static gboolean change_shortcut(Assistant *app, const char *name)
+{
+    if (app->shortcut && g_str_equal(name, app->shortcut_name))
+        return TRUE;
+    Shortcut *replacement = shortcut_grab(name, shortcut_event, app);
+    if (!replacement)
+        return FALSE;
+    if (app->shortcut_recording)
+        reset(app, NULL);
+    shortcut_free(app->shortcut);
+    app->shortcut = replacement;
+    g_free(app->shortcut_name);
+    app->shortcut_name = g_strdup(name);
+    return TRUE;
+}
+
+static void resume_shortcut(Assistant *app)
+{
+    if (!app->capturing_shortcut)
+        return;
+    app->capturing_shortcut = FALSE;
+    app->shortcut = shortcut_grab(app->shortcut_name, shortcut_event, app);
+}
+
 static void window_command(char *line, gpointer data)
 {
     Assistant *app = data;
     const char *command = g_strstrip(line);
     if (g_str_equal(command, "ready")) {
-        window_send(app, "{\"shortcut\":%s,\"progress\":%d}\n", json_boolean(app->shortcut != NULL), app->progress);
+        publish_shortcut(app);
+        window_send(app, "{\"progress\":%d}\n", app->progress);
         publish_rate(app);
         publish_exchange(app);
         publish_status(app);
@@ -761,6 +804,20 @@ static void window_command(char *line, gpointer data)
             record(app, FALSE);
     } else if (g_str_equal(command, "cancel") && app->phase != IDLE) {
         reset(app, NULL);
+    } else if (g_str_equal(command, "capture-shortcut")) {
+        if (app->shortcut_recording)
+            reset(app, NULL);
+        shortcut_free(g_steal_pointer(&app->shortcut));
+        app->capturing_shortcut = TRUE;
+        window_send(app, "{\"shortcutCaptureReady\":true}\n");
+    } else if (g_str_equal(command, "resume-shortcut")) {
+        resume_shortcut(app);
+        publish_shortcut(app);
+    } else if (g_str_has_prefix(command, "shortcut ")) {
+        resume_shortcut(app);
+        gboolean saved = change_shortcut(app, command + sizeof("shortcut ") - 1);
+        publish_shortcut(app);
+        window_send(app, "{\"shortcutSaved\":%s}\n", json_boolean(saved));
     } else if (g_str_equal(command, "preferences")) {
         reload_preferences(app);
     }
@@ -769,6 +826,7 @@ static void window_command(char *line, gpointer data)
 static void window_exited(int code, gpointer data)
 {
     Assistant *app = data;
+    resume_shortcut(app);
     if (!app->tray) {
         app->exit_code = code == 0 || code == 2 ? 0 : 1;
         g_main_loop_quit(app->loop);
@@ -874,6 +932,7 @@ static void free_app(Assistant *app)
     g_clear_object(&app->network);
     audio_free(app->audio);
     shortcut_free(app->shortcut);
+    g_free(app->shortcut_name);
     model_free(app->model);
     tray_free(app->tray);
     g_free(app->window_path);
@@ -962,7 +1021,11 @@ int main(int argc, char **argv)
         app.tray = tray_start(icon, open_window, open_menu, &app);
     }
     app.audio = audio_new(audio_event, prefill_recording, &app);
-    app.shortcut = shortcut_grab(shortcut_event, &app);
+    g_autoptr(GKeyFile) preferences = read_preferences();
+    app.shortcut_name = g_key_file_get_string(preferences, "General", "shortcut", NULL);
+    if (!app.shortcut_name)
+        app.shortcut_name = g_strdup(DEFAULT_SHORTCUT);
+    app.shortcut = shortcut_grab(app.shortcut_name, shortcut_event, &app);
     reload_preferences(&app);
     status(&app, model_installed(app.model) ? STATUS_READY : STATUS_SETUP, NULL, FALSE);
     g_signal_connect(server, "incoming", G_CALLBACK(activate_instance), &app);

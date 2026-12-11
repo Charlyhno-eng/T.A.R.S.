@@ -1,21 +1,21 @@
 #include "interface.h"
+#include "shortcut-default.h"
 
-#include <QButtonGroup>
-#include <QDialog>
 #include <QFrame>
 #include <QGridLayout>
 #include <QIcon>
+#include <QKeyEvent>
+#include <QKeySequence>
 #include <QLocale>
 #include <QPainter>
 #include <QPlainTextEdit>
-#include <QRadioButton>
 #include <QShortcut>
+#include <QStyle>
 #include <QTextBlockFormat>
 #include <QTextCursor>
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <array>
 
 namespace {
 constexpr int contentMinimumHeight = 120;
@@ -24,19 +24,21 @@ constexpr int cardSpacing = 12;
 constexpr int statusSpacing = 4;
 
 constexpr auto interfaceStyle = R"(
-    QWidget#assistant, QDialog#settingsDialog { background: #0c111a; color: #eef4fc; }
-    QDialog#settingsDialog { border: 1px solid #354660; }
+    QWidget#assistant { background: #0c111a; color: #eef4fc; }
     QLabel#brand { color: #f3f7ff; font-size: 34px; font-weight: 700; }
     QLabel#subtitle { color: #abb9ca; font-size: 13px; }
     QWidget#mascot, QPlainTextEdit#exchange {
         background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #141e2e, stop:1 #0e1622);
         border: 1px solid #253448; border-radius: 22px;
     }
-    QFrame#statusCard { background: #151e2b; border: 1px solid #2a394d; border-radius: 18px; }
+    QFrame#statusCard, QFrame#settingsPage { background: #151e2b; border: 1px solid #2a394d; border-radius: 18px; }
     QLabel#statusTitle, QLabel#settingsTitle { color: #f3f7ff; font-size: 20px; font-weight: 700; }
     QLabel#detail, QLabel#shortcutLabel, QLabel#percent, QLabel#generationRate { color: #b7c8db; font-size: 13px; }
     QLabel#fieldLabel, QRadioButton { color: #edf4ff; font-size: 14px; }
     QLabel#fieldLabel { font-weight: 600; }
+    QLabel#bindingFeedback { color: #b7c8db; font-size: 13px; }
+    QPushButton#captureBinding { text-align: left; }
+    QPushButton#captureBinding[capturing="true"] { border-color: #9de3ff; background: #203047; }
     QFrame#divider { background: #2a394d; }
     QLabel[key="true"] {
         background: #202c3d; color: #e2effd; border: 1px solid #3b506b;
@@ -73,6 +75,35 @@ constexpr auto interfaceStyle = R"(
     QProgressBar#progress { background: #263a52; border: none; border-radius: 4px; }
     QProgressBar#progress::chunk { background: #9de3ff; border-radius: 4px; }
 )";
+QString bindingFromKey(const QKeyEvent &event)
+{
+    const auto modifiers = event.modifiers();
+    QStringList parts;
+    if (modifiers.testFlag(Qt::ControlModifier))
+        parts.append("Ctrl");
+    if (modifiers.testFlag(Qt::AltModifier))
+        parts.append("Alt");
+    if (modifiers.testFlag(Qt::ShiftModifier))
+        parts.append("Shift");
+    if (modifiers.testFlag(Qt::MetaModifier))
+        parts.append("Super");
+    if (parts.isEmpty() || modifiers.testFlag(Qt::KeypadModifier) ||
+        modifiers.testFlag(Qt::GroupSwitchModifier))
+        return {};
+
+    const int key = event.key() == Qt::Key_Backtab ? Qt::Key_Tab : event.key();
+    if (key == Qt::Key_unknown || key == 0 || (key >= Qt::Key_Shift && key <= Qt::Key_ScrollLock))
+        return {};
+    parts.append(key == Qt::Key_Plus ? QStringLiteral("Plus")
+                                     : QKeySequence(key).toString(QKeySequence::PortableText));
+    return parts.join('+');
+}
+
+int captureKey(const QKeyEvent &event)
+{
+    return event.nativeScanCode() ? int(event.nativeScanCode()) : event.key();
+}
+
 }
 
 class Mascot : public QWidget {
@@ -173,7 +204,8 @@ private:
 AssistantView::AssistantView(QWidget *parent)
     : QWidget(parent),
       language_(settings_.value("language").toString() == "en" ? Language::English : Language::French),
-      mascot_(new Mascot(this))
+      mascot_(new Mascot(this)),
+      shortcutName_(settings_.value("shortcut", QStringLiteral(DEFAULT_SHORTCUT)).toString())
 {
     setObjectName("assistant");
     setAttribute(Qt::WA_StyledBackground);
@@ -207,12 +239,14 @@ AssistantView::AssistantView(QWidget *parent)
     exchangeButton_.setCheckable(true);
     exchangeButton_.hide();
     settingsButton_.setIcon(QIcon(":/assets/settings.png"));
-    connect(&settingsButton_, &QPushButton::clicked, this, &AssistantView::openSettings);
+    settingsButton_.setCheckable(true);
+    connect(&settingsButton_, &QPushButton::clicked, this, &AssistantView::showSettings);
     header->addLayout(headerActions, 0, 1);
     header->setAlignment(headerActions, Qt::AlignRight | Qt::AlignVCenter);
     layout->addLayout(header);
 
     content_.addWidget(mascot_);
+    buildSettings();
     layout->addWidget(&content_, 1);
     connect(&exchangeButton_, &QPushButton::toggled, this, [this](bool show) {
         if (show && !exchangeText_) {
@@ -269,15 +303,8 @@ AssistantView::AssistantView(QWidget *parent)
     shortcutLabel_.setObjectName("shortcutLabel");
     shortcut->addWidget(&shortcutLabel_);
     shortcut->addStretch();
-    auto *ctrl = new QLabel("Ctrl", &shortcut_);
-    auto *plus = new QLabel("+", &shortcut_);
-    auto *tab = new QLabel("Tab", &shortcut_);
-    ctrl->setProperty("key", true);
-    tab->setProperty("key", true);
-    plus->setObjectName("shortcutLabel");
-    shortcut->addWidget(ctrl);
-    shortcut->addWidget(plus);
-    shortcut->addWidget(tab);
+    shortcutKeys_.setProperty("key", true);
+    shortcut->addWidget(&shortcutKeys_);
     actions->addWidget(&shortcut_);
 
     auto *transfer = new QHBoxLayout(&transfer_);
@@ -310,7 +337,9 @@ AssistantView::AssistantView(QWidget *parent)
     actions->addWidget(&controls_);
     auto *cancelShortcut = new QShortcut(Qt::Key_Escape, this);
     connect(cancelShortcut, &QShortcut::activated, this, [this] {
-        if (cancel_.isVisible()) {
+        if (settingsPage_->isVisible()) {
+            showSettings(false);
+        } else if (cancel_.isVisible()) {
             cancel_.click();
         } else if (cancelDownload_.isVisible()) {
             cancelDownload_.click();
@@ -320,76 +349,188 @@ AssistantView::AssistantView(QWidget *parent)
     updateLanguage();
 }
 
-void AssistantView::openSettings()
+void AssistantView::buildSettings()
 {
-    QDialog dialog(this);
-    dialog.setObjectName("settingsDialog");
-    dialog.setMinimumWidth(370);
-    auto *layout = new QVBoxLayout(&dialog);
+    settingsPage_ = new QFrame;
+    settingsPage_->setObjectName("settingsPage");
+    settingsPage_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Ignored);
+    auto *layout = new QVBoxLayout(settingsPage_);
     layout->setContentsMargins(24, 20, 24, 24);
     layout->setSpacing(12);
+    settingsTitle_.setObjectName("settingsTitle");
+    layout->addWidget(&settingsTitle_);
+    layout->addSpacing(8);
 
-    auto *title = new QLabel;
-    title->setObjectName("settingsTitle");
-    layout->addWidget(title);
-    auto *languageLabel = new QLabel;
-    languageLabel->setObjectName("fieldLabel");
-    layout->addWidget(languageLabel);
+    languageLabel_.setObjectName("fieldLabel");
+    layout->addWidget(&languageLabel_);
     auto *languages = new QHBoxLayout;
     languages->setSpacing(16);
-    QButtonGroup choices(&dialog);
-    auto *french = new QRadioButton("Français");
-    auto *english = new QRadioButton("English");
-    choices.addButton(french, 0);
-    choices.addButton(english, 1);
-    languages->addWidget(french);
-    languages->addWidget(english);
+    languages->addWidget(&french_);
+    languages->addWidget(&english_);
     languages->addStretch();
     layout->addLayout(languages);
+    connect(&english_, &QRadioButton::toggled, this, &AssistantView::updateSettings);
+
+    layout->addSpacing(8);
+    bindingLabel_.setObjectName("fieldLabel");
+    bindingLabel_.setBuddy(&captureBinding_);
+    layout->addWidget(&bindingLabel_);
+    captureBinding_.setObjectName("captureBinding");
+    captureBinding_.installEventFilter(this);
+    layout->addWidget(&captureBinding_);
+    bindingFeedback_.setObjectName("bindingFeedback");
+    bindingFeedback_.setWordWrap(true);
+    layout->addWidget(&bindingFeedback_);
+    layout->addStretch();
 
     auto *buttons = new QHBoxLayout;
-    buttons->setSpacing(8);
-    auto *cancel = new QPushButton(&dialog);
-    auto *save = new QPushButton(&dialog);
-    save->setObjectName("saveSettings");
-    save->setDefault(true);
-    cancel->setAutoDefault(false);
-    for (auto *button : {cancel, save}) {
-        button->setCursor(Qt::PointingHandCursor);
-    }
     buttons->addStretch();
-    buttons->addWidget(cancel);
-    buttons->addWidget(save);
-    connect(save, &QPushButton::clicked, &dialog, &QDialog::accept);
-    connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
-    layout->addSpacing(4);
+    saveSettings_.setObjectName("saveSettings");
+    for (auto *button : {&captureBinding_, &cancelSettings_, &saveSettings_})
+        button->setCursor(Qt::PointingHandCursor);
+    buttons->addWidget(&cancelSettings_);
+    buttons->addWidget(&saveSettings_);
     layout->addLayout(buttons);
-
-    const std::array<Language, 2> languagesById{Language::French, Language::English};
-    int current = language_ == Language::English ? 1 : 0;
-    const auto render = [&] {
-        const auto language = languagesById[current];
-        title->setText(localized(language, "Paramètres", "Settings"));
-        dialog.setWindowTitle(title->text());
-        languageLabel->setText(localized(language, "Langue", "Language"));
-        cancel->setText(localized(language, "Annuler", "Cancel"));
-        save->setText(localized(language, "Enregistrer", "Save"));
-    };
-    choices.button(current)->setChecked(true);
-    connect(&choices, &QButtonGroup::idClicked, &dialog, [&](int id) {
-        current = id;
-        render();
+    connect(&cancelSettings_, &QPushButton::clicked, this, [this] { showSettings(false); });
+    connect(&saveSettings_, &QPushButton::clicked, this, &AssistantView::saveSettings);
+    connect(&captureBinding_, &QPushButton::clicked, this, [this] {
+        if (capturingBinding_) {
+            finishShortcutCapture();
+            return;
+        }
+        captureBinding_.setFocus();
+        capturingBinding_ = true;
+        bindingError_ = BindingFeedback::None;
+        updateSettings();
+        shortcutCaptureChanged(true);
     });
-    render();
-    if (dialog.exec() != QDialog::Accepted) {
+    content_.addWidget(settingsPage_);
+}
+
+void AssistantView::showSettings(bool show)
+{
+    if (savingSettings_)
         return;
+    if (show) {
+        card_->hide();
+        settingsPage_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+        draftBinding_ = shortcutName_;
+        bindingError_ = BindingFeedback::None;
+        (language_ == Language::English ? english_ : french_).setChecked(true);
+        content_.setCurrentWidget(settingsPage_);
+        updateSettings();
+    } else {
+        finishShortcutCapture();
+        settingsPage_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Ignored);
+        content_.setCurrentWidget(exchangeButton_.isChecked() && exchangeText_ ?
+                                  static_cast<QWidget *>(exchangeText_) : mascot_);
     }
-    language_ = languagesById[current];
-    settings_.setValue("language", languageCode(language_));
-    settings_.sync();
-    updateLanguage();
-    if (preferencesChanged) {
-        preferencesChanged();
+    settingsButton_.setChecked(show);
+    exchangeButton_.setVisible(!show && !answer_.isEmpty());
+    card_->setVisible(!show);
+}
+
+void AssistantView::updateSettings()
+{
+    const auto language = english_.isChecked() ? Language::English : Language::French;
+    const auto copy = [language](const char *fr, const char *en) { return localized(language, fr, en); };
+    settingsTitle_.setText(copy("Paramètres", "Settings"));
+    languageLabel_.setText(copy("Langue", "Language"));
+    bindingLabel_.setText(copy("Raccourci global", "Global shortcut"));
+    captureBinding_.setToolTip(copy("Cliquez pour saisir un raccourci", "Click to enter a shortcut"));
+    captureBinding_.setText(capturingBinding_ && !capturedKey_ ?
+                            copy("Appuyez sur votre raccourci…", "Press your shortcut…") : draftBinding_);
+    if (captureBinding_.property("capturing").toBool() != capturingBinding_) {
+        captureBinding_.setProperty("capturing", capturingBinding_);
+        captureBinding_.style()->unpolish(&captureBinding_);
+        captureBinding_.style()->polish(&captureBinding_);
+    }
+    QString feedback;
+    if (!capturingBinding_)
+        feedback = copy("Cliquez sur le raccourci pour le modifier.",
+                        "Click the shortcut to change it.");
+    if (bindingError_ == BindingFeedback::Invalid)
+        feedback = copy("Utilisez une touche avec Ctrl, Alt, Maj ou Super.",
+                        "Use a key with Ctrl, Alt, Shift or Super.");
+    else if (bindingError_ == BindingFeedback::Unavailable)
+        feedback = copy("Cette combinaison est déjà utilisée ou indisponible dans cette session.",
+                        "This combination is already in use or unavailable in this session.");
+    bindingFeedback_.setText(feedback);
+    bindingFeedback_.setVisible(!feedback.isEmpty());
+    cancelSettings_.setText(copy("Annuler", "Cancel"));
+    saveSettings_.setText(copy("Enregistrer", "Save"));
+    saveSettings_.setEnabled(!capturingBinding_ && !savingSettings_);
+    captureBinding_.setEnabled(!savingSettings_);
+    cancelSettings_.setEnabled(!savingSettings_);
+    settingsButton_.setEnabled(!savingSettings_);
+}
+
+void AssistantView::shortcutCaptureReady()
+{
+    captureReady_ = capturingBinding_;
+}
+
+void AssistantView::finishShortcutCapture()
+{
+    if (!capturingBinding_)
+        return;
+    capturingBinding_ = captureReady_ = false;
+    capturedKey_ = 0;
+    shortcutCaptureChanged(false);
+    updateSettings();
+}
+
+bool AssistantView::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched != &captureBinding_ || !capturingBinding_)
+        return QWidget::eventFilter(watched, event);
+
+    switch (event->type()) {
+    case QEvent::FocusOut:
+        finishShortcutCapture();
+        break;
+    case QEvent::ShortcutOverride:
+        event->accept();
+        return true;
+    case QEvent::KeyPress: {
+        const auto &key = *static_cast<QKeyEvent *>(event);
+        if (!captureReady_ || capturedKey_ || key.isAutoRepeat())
+            return true;
+        if (key.key() == Qt::Key_Escape && key.modifiers() == Qt::NoModifier) {
+            finishShortcutCapture();
+        } else if (key.key() < Qt::Key_Shift || key.key() > Qt::Key_ScrollLock) {
+            const auto binding = bindingFromKey(key);
+            if (binding.isEmpty()) {
+                bindingError_ = BindingFeedback::Invalid;
+            } else {
+                draftBinding_ = binding;
+                capturedKey_ = captureKey(key);
+                bindingError_ = BindingFeedback::None;
+            }
+            updateSettings();
+        }
+        return true;
+    }
+    case QEvent::KeyRelease: {
+        const auto &key = *static_cast<QKeyEvent *>(event);
+        if (capturedKey_ && !key.isAutoRepeat() && captureKey(key) == capturedKey_)
+            finishShortcutCapture();
+        return true;
+    }
+    default:
+        break;
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void AssistantView::saveSettings()
+{
+    if (draftBinding_ != shortcutName_) {
+        savingSettings_ = true;
+        updateSettings();
+        shortcutChanged(draftBinding_);
+    } else {
+        shortcutSaved(true);
     }
 }
 
@@ -406,10 +547,31 @@ void AssistantView::updateLanguage()
     setTokensPerSecond(tokensPerSecond_);
 }
 
-void AssistantView::setShortcutAvailable(bool available)
+void AssistantView::setShortcut(const QString &name, bool available)
 {
+    shortcutName_ = name;
+    shortcutKeys_.setText(name);
     shortcutAvailable_ = available;
     showStatus(status_, statusDetail_, engineAvailable_);
+}
+
+void AssistantView::shortcutSaved(bool saved)
+{
+    savingSettings_ = false;
+    if (!saved) {
+        bindingError_ = BindingFeedback::Unavailable;
+        updateSettings();
+        return;
+    }
+    language_ = english_.isChecked() ? Language::English : Language::French;
+    settings_.setValue("language", languageCode(language_));
+    settings_.setValue("shortcut", shortcutName_);
+    settings_.sync();
+    if (preferencesChanged)
+        preferencesChanged();
+    updateLanguage();
+    updateSettings();
+    showSettings(false);
 }
 
 void AssistantView::setExchange(const QString &question, const QString &answer)
@@ -417,7 +579,7 @@ void AssistantView::setExchange(const QString &question, const QString &answer)
     question_ = question;
     answer_ = answer;
     exchangeDirty_ = true;
-    exchangeButton_.show();
+    exchangeButton_.setVisible(!settingsButton_.isChecked());
     updateExchange();
 }
 
@@ -499,8 +661,8 @@ void AssistantView::showStatus(Status status, const QString &detail, bool engine
     case STATUS_READY:
         title = copy("Prêt à vous écouter", "Ready to listen");
         if (!shortcutAvailable_) {
-            description = copy("Le raccourci Ctrl+Tab est indisponible dans cette session.",
-                               "The Ctrl+Tab shortcut is unavailable in this session.");
+            description = copy("Le raccourci %1 est indisponible dans cette session.",
+                               "The %1 shortcut is unavailable in this session.").arg(shortcutName_);
         }
         accent = QColor("#82e9ca");
         showShortcut = true;
@@ -540,9 +702,15 @@ void AssistantView::showStatus(Status status, const QString &detail, bool engine
 
     const bool canDownload = status == STATUS_SETUP || status == STATUS_DOWNLOAD_FAILED;
     const bool downloading = status == STATUS_DOWNLOADING;
-    shortcutLabel_.setText(status == STATUS_LISTENING ? copy("Relâcher pour envoyer", "Release to send")
-                                                      : copy("Maintenir pour parler", "Hold to speak"));
-    shortcut_.setVisible(showShortcut && shortcutAvailable_);
+    const bool canInterrupt = status == STATUS_TRANSCRIBING || status == STATUS_ANSWERING ||
+        status == STATUS_SYNTHESIZING || status == STATUS_SPEAKING;
+    auto shortcutHint = copy("Maintenir pour parler", "Hold to speak");
+    if (status == STATUS_LISTENING)
+        shortcutHint = copy("Relâcher pour envoyer", "Release to send");
+    else if (canInterrupt)
+        shortcutHint = copy("Appuyer pour interrompre", "Press to interrupt");
+    shortcutLabel_.setText(shortcutHint);
+    shortcut_.setVisible((showShortcut || canInterrupt) && shortcutAvailable_);
     download_.setText(status == STATUS_DOWNLOAD_FAILED ? copy("Réessayer le téléchargement", "Retry download")
                                                       : copy("Télécharger le modèle", "Download the model"));
     download_.setVisible(canDownload);

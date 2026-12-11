@@ -83,6 +83,13 @@ int main(int argc, char **argv)
         window.preferencesChanged = [] { send("preferences"); };
     }
 
+    window.shortcutCaptureChanged = [](bool capturing) {
+        send(capturing ? "capture-shortcut" : "resume-shortcut");
+    };
+    window.shortcutChanged = [](const QString &name) {
+        send(("shortcut " + name).toUtf8().constData());
+    };
+
     QObject::connect(window.downloadButton(), &QPushButton::clicked, &window, [] { send("download"); });
     QObject::connect(window.cancelDownloadButton(), &QPushButton::clicked, &window, [] { send("cancel-download"); });
     QObject::connect(window.restartButton(), &QPushButton::clicked, &window, [] { send("restart"); });
@@ -104,7 +111,13 @@ int main(int argc, char **argv)
             const auto message = QJsonDocument::fromJson(input.sliced(start, end - start)).object();
             start = end + 1;
             if (message.contains("shortcut")) {
-                window.setShortcutAvailable(message.value("shortcut").toBool());
+                window.setShortcut(message.value("shortcutName").toString(), message.value("shortcut").toBool());
+            }
+            if (message.value("shortcutCaptureReady").toBool()) {
+                window.shortcutCaptureReady();
+            }
+            if (message.contains("shortcutSaved")) {
+                window.shortcutSaved(message.value("shortcutSaved").toBool());
             }
             if (message.contains("status")) {
                 window.showStatus(Status(message.value("status").toInt()), message.value("detail").toString(),
