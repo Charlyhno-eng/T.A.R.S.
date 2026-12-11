@@ -110,6 +110,9 @@ int main(int argc, char **argv)
             if (message.contains("progress")) {
                 window.setDownloadProgress(message.value("progress").toInt());
             }
+            if (message.contains("tokensPerSecond")) {
+                window.setTokensPerSecond(message.value("tokensPerSecond").toDouble());
+            }
             const auto answer = message.value("answer").toString();
             if (!answer.isEmpty()) {
                 window.setExchange(message.value("question").toString(), answer);

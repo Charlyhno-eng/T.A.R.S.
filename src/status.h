@@ -1,4 +1,7 @@
 #pragma once
 
-enum class Status { Setup, Downloading, DownloadFailed, Loading, Ready,
-                    Listening, Transcribing, Answering, Synthesizing, Speaking, Error };
+typedef enum {
+    STATUS_SETUP, STATUS_DOWNLOADING, STATUS_DOWNLOAD_FAILED, STATUS_LOADING, STATUS_READY,
+    STATUS_LISTENING, STATUS_TRANSCRIBING, STATUS_ANSWERING, STATUS_SYNTHESIZING,
+    STATUS_SPEAKING, STATUS_ERROR
+} Status;

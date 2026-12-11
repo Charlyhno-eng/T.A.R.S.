@@ -13,8 +13,3 @@ inline QString localized(Language language, const char *french, const char *engl
 {
     return QString::fromUtf8(language == Language::English ? english : french);
 }
-
-inline QString defaultWaitingPhrase(Language language)
-{
-    return localized(language, "Je réfléchis.", "Let me think.");
-}

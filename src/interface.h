@@ -13,6 +13,7 @@
 #include <functional>
 
 class Mascot;
+class QFrame;
 class QPlainTextEdit;
 
 class AssistantView : public QWidget {
@@ -26,11 +27,11 @@ public:
     QPushButton *cancelButton() { return &cancel_; }
     QString statusTitle() const { return title_.text(); }
     Language language() const { return language_; }
-    QString waitingPhrase(Language language) const;
     std::function<void()> preferencesChanged;
     void setShortcutAvailable(bool available);
     void setExchange(const QString &question, const QString &answer);
     void setDownloadProgress(int percent);
+    void setTokensPerSecond(double rate);
     void showStatus(Status status, const QString &detail = {}, bool engineAvailable = false);
 
 private:
@@ -40,7 +41,7 @@ private:
 
     QSettings settings_{"T.A.R.S.", "tars"};
     Language language_ = Language::French;
-    Status status_ = Status::Setup;
+    Status status_ = STATUS_SETUP;
     QString statusDetail_;
     bool engineAvailable_ = false;
     bool shortcutAvailable_ = false;
@@ -49,11 +50,16 @@ private:
     QPlainTextEdit *exchangeText_ = nullptr;
     QPushButton exchangeButton_;
     QString question_, answer_;
+    bool exchangeDirty_ = true;
+    Language exchangeLanguage_ = Language::French;
     QLabel subtitle_;
     QPushButton settingsButton_;
+    QFrame *card_;
     QLabel indicator_;
     QLabel title_;
     QLabel detail_;
+    QLabel generationRate_;
+    double tokensPerSecond_ = 0;
     QWidget actions_;
     QWidget shortcut_;
     QLabel shortcutLabel_;

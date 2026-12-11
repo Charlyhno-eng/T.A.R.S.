@@ -19,7 +19,7 @@ remove_legacy_autostart() {
 
 if [ "$#" -eq 1 ] && [ "$1" = "--uninstall" ]; then
     remove_legacy_autostart
-    rm -f -- "$launcher" "$app/tars" "$app/bin/llama-server" "$app/tars-mascot.png" \
+    rm -f -- "$launcher" "$app/tars" "$app/bin/llama-server" "$app/tars-mascot.png" "$app/tray-icon.argb" \
         "$app/LICENSE" "$app/LICENSE.llama.cpp" "$app/LICENSE.cpp-httplib" "$app/install.sh" "$app/bin/tars-window"
     rmdir -- "$app/bin" "$app" 2>/dev/null || true
     printf 'T.A.R.S. has been uninstalled. Downloaded models are kept.\n'
@@ -48,6 +48,7 @@ install -Dm755 -- "$bundle/tars" "$app/tars"
 install -Dm755 -- "$bundle/bin/llama-server" "$app/bin/llama-server"
 install -Dm755 -- "$bundle/bin/tars-window" "$app/bin/tars-window"
 install -Dm644 -- "$bundle/tars-mascot.png" "$app/tars-mascot.png"
+install -Dm644 -- "$bundle/tray-icon.argb" "$app/tray-icon.argb"
 install -Dm644 -- "$bundle/LICENSE" "$app/LICENSE"
 install -Dm644 -- "$bundle/LICENSE.llama.cpp" "$app/LICENSE.llama.cpp"
 install -Dm644 -- "$bundle/LICENSE.cpp-httplib" "$app/LICENSE.cpp-httplib"

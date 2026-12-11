@@ -1,33 +1,18 @@
 #pragma once
 
-#include <QByteArray>
-#include <QObject>
+#include <glib.h>
 
-#include <functional>
-#include <memory>
+enum { INPUT_RATE = 16000, OUTPUT_RATE = 24000, RECORDING_SECONDS = 30 };
+typedef struct Audio Audio;
+typedef enum { AUDIO_FINISHED, AUDIO_CAPTURE_ERROR, AUDIO_PLAYBACK_ERROR } AudioEvent;
 
-class Audio : public QObject {
-public:
-    static constexpr int inputRate = 16000;
-    static constexpr int outputRate = 24000;
-    static constexpr int recordingSeconds = 30;
-
-    Audio();
-    ~Audio() override;
-
-    bool record();
-    QByteArray recordingSnapshot() const;
-    QByteArray stopRecording();
-    void preparePlayback();
-    bool play(const QByteArray &pcm, bool complete = true);
-    bool append(const QByteArray &pcm, bool complete = false);
-    void cancel();
-    void suspend();
-
-    std::function<void()> playbackFinished;
-    std::function<void(bool recording)> failed;
-
-private:
-    struct Connection;
-    std::unique_ptr<Connection> connection_;
-};
+Audio *audio_new(void (*notify)(AudioEvent, gpointer), gpointer data);
+gboolean audio_record(Audio *audio);
+const GByteArray *audio_recording(Audio *audio);
+const GByteArray *audio_stop_recording(Audio *audio);
+void audio_prepare_playback(Audio *audio);
+gboolean audio_play(Audio *audio, const void *pcm, guint size, gboolean complete);
+gboolean audio_append(Audio *audio, const void *pcm, guint size, gboolean complete);
+void audio_cancel(Audio *audio);
+void audio_suspend(Audio *audio);
+void audio_free(Audio *audio);

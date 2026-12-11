@@ -1,33 +1,39 @@
 #include "interface.h"
 
-#include <QPlainTextEdit>
-
 #include <QButtonGroup>
 #include <QDialog>
-#include <QDialogButtonBox>
 #include <QFrame>
-#include <QLineEdit>
+#include <QGridLayout>
+#include <QLocale>
 #include <QPainter>
+#include <QPlainTextEdit>
 #include <QRadioButton>
 #include <QShortcut>
+#include <QTextBlockFormat>
 #include <QTextCursor>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <array>
 
 namespace {
+constexpr int contentMinimumHeight = 120;
+constexpr int cardPadding = 16;
+constexpr int cardSpacing = 12;
+constexpr int statusSpacing = 4;
+
 constexpr auto interfaceStyle = R"(
     QWidget#assistant, QDialog#settingsDialog { background: #0c111a; color: #eef4fc; }
     QDialog#settingsDialog { border: 1px solid #354660; }
     QLabel#brand { color: #f3f7ff; font-size: 34px; font-weight: 700; }
-    QLabel#subtitle, QLabel#settingsHint { color: #abb9ca; font-size: 13px; }
-    QWidget#mascot {
+    QLabel#subtitle { color: #abb9ca; font-size: 13px; }
+    QWidget#mascot, QPlainTextEdit#exchange {
         background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #141e2e, stop:1 #0e1622);
         border: 1px solid #253448; border-radius: 22px;
     }
     QFrame#statusCard { background: #151e2b; border: 1px solid #2a394d; border-radius: 18px; }
     QLabel#statusTitle, QLabel#settingsTitle { color: #f3f7ff; font-size: 20px; font-weight: 700; }
-    QLabel#detail, QLabel#shortcutLabel, QLabel#percent { color: #b7c8db; font-size: 13px; }
+    QLabel#detail, QLabel#shortcutLabel, QLabel#percent, QLabel#generationRate { color: #b7c8db; font-size: 13px; }
     QLabel#fieldLabel, QRadioButton { color: #edf4ff; font-size: 14px; }
     QLabel#fieldLabel { font-weight: 600; }
     QFrame#divider { background: #2a394d; }
@@ -35,19 +41,27 @@ constexpr auto interfaceStyle = R"(
         background: #202c3d; color: #e2effd; border: 1px solid #3b506b;
         border-radius: 6px; padding: 3px 9px; font-size: 13px; font-weight: 600;
     }
-    QPushButton, QLineEdit, QPlainTextEdit {
+    QPushButton, QPlainTextEdit {
         background: #172131; color: #eef4fc; border: 1px solid #354660;
         border-radius: 8px; padding: 8px 12px; font-size: 13px;
     }
-    QPushButton:hover { background: #203047; }
-    QPushButton:focus, QLineEdit:focus, QPlainTextEdit:focus { border-color: #9de3ff; }
-    QLineEdit { padding: 10px; selection-background-color: #2c5e7d; }
-    QRadioButton { spacing: 8px; padding: 4px; }
+    QPushButton:hover, QPushButton:checked { background: #203047; }
+    QPushButton:pressed { background: #2a3d55; }
+    QPushButton:focus, QPlainTextEdit:focus { border-color: #9de3ff; }
+    QPlainTextEdit#exchange {
+        padding: 14px; font-size: 14px; selection-background-color: #2c5e7d;
+    }
+    QScrollBar:vertical { width: 8px; background: transparent; margin: 4px 0; }
+    QScrollBar::handle:vertical { background: #49617e; border-radius: 4px; min-height: 24px; }
+    QScrollBar::handle:vertical:hover { background: #6a85a2; }
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+    QRadioButton { spacing: 8px; padding: 3px 4px 3px 0; }
     QRadioButton::indicator {
         width: 12px; height: 12px; border: 1px solid #7c93ad;
         border-radius: 7px; background: #172131;
     }
-    QRadioButton::indicator:checked { background: #9de3ff; border: 2px solid #4d758f; }
+    QRadioButton::indicator:checked { background: #9de3ff; border-color: #4d758f; }
     QPushButton[primary="true"], QPushButton#saveSettings {
         background: #9de3ff; color: #0b2433; border-color: #9de3ff; font-weight: 700;
     }
@@ -56,11 +70,6 @@ constexpr auto interfaceStyle = R"(
     QProgressBar#progress { background: #263a52; border: none; border-radius: 4px; }
     QProgressBar#progress::chunk { background: #9de3ff; border-radius: 4px; }
 )";
-
-QString phraseKey(Language language)
-{
-    return QString("waitingPhrase/") + languageCode(language);
-}
 }
 
 class Mascot : public QWidget {
@@ -69,7 +78,7 @@ public:
     {
         setObjectName("mascot");
         setAttribute(Qt::WA_StyledBackground);
-        setMinimumHeight(190);
+        setMinimumHeight(contentMinimumHeight);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     }
 
@@ -110,7 +119,7 @@ private:
                 painter.drawPoint(x, y);
             }
         }
-        painter.translate(rect().center() + QPoint(1, 1));
+        painter.translate(QRectF(rect()).center());
         const qreal scale = qMin(qMin(width() / 370.0, height() / 332.0), 1.3);
         painter.scale(scale, scale);
 
@@ -167,71 +176,75 @@ AssistantView::AssistantView(QWidget *parent) : QWidget(parent), mascot_(new Mas
     language_ = settings_.value("language").toString() == "en" ? Language::English : Language::French;
 
     auto *layout = new QVBoxLayout(this);
-    layout->setContentsMargins(24, 21, 24, 24);
+    layout->setSizeConstraint(QLayout::SetMinimumSize);
+    layout->setContentsMargins(24, 20, 24, 24);
     layout->setSpacing(16);
 
-    auto *header = new QHBoxLayout;
-    auto *identity = new QVBoxLayout;
-    identity->setSpacing(0);
+    auto *header = new QGridLayout;
+    header->setColumnStretch(0, 1);
+    header->setHorizontalSpacing(12);
+    header->setVerticalSpacing(4);
     auto *brand = new QLabel("T.A.R.S.", this);
     brand->setObjectName("brand");
     subtitle_.setObjectName("subtitle");
-    identity->addWidget(brand);
-    identity->addWidget(&subtitle_);
-    header->addLayout(identity, 1);
+    header->addWidget(brand, 0, 0);
+    header->addWidget(&subtitle_, 1, 0, Qt::AlignVCenter);
     settingsButton_.setCursor(Qt::PointingHandCursor);
     connect(&settingsButton_, &QPushButton::clicked, this, &AssistantView::openSettings);
-    header->addWidget(&settingsButton_, 0, Qt::AlignVCenter);
+    header->addWidget(&settingsButton_, 0, 1, Qt::AlignRight | Qt::AlignVCenter);
     layout->addLayout(header);
+    auto *exchangeLayout = new QVBoxLayout;
+    exchangeLayout->setSpacing(8);
     content_.addWidget(mascot_);
-    layout->addWidget(&content_, 1);
+    exchangeLayout->addWidget(&content_, 1);
     exchangeButton_.setCursor(Qt::PointingHandCursor);
     exchangeButton_.setCheckable(true);
     exchangeButton_.hide();
+    exchangeLayout->addWidget(&exchangeButton_, 0, Qt::AlignRight);
+    layout->addLayout(exchangeLayout, 1);
     connect(&exchangeButton_, &QPushButton::toggled, this, [this](bool show) {
         if (show && !exchangeText_) {
             exchangeText_ = new QPlainTextEdit;
+            exchangeText_->setObjectName("exchange");
             exchangeText_->setReadOnly(true);
-            exchangeText_->setMinimumHeight(190);
+            exchangeText_->setMinimumHeight(contentMinimumHeight);
+            exchangeText_->setTabChangesFocus(true);
+            exchangeText_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
             content_.addWidget(exchangeText_);
         }
         content_.setCurrentWidget(show ? static_cast<QWidget *>(exchangeText_) : mascot_);
         updateExchange();
     });
-    layout->addWidget(&exchangeButton_, 0, Qt::AlignRight);
 
     auto *card = new QFrame(this);
+    card_ = card;
     card->setObjectName("statusCard");
-    card->setMinimumHeight(134);
     auto *cardLayout = new QVBoxLayout(card);
-    cardLayout->setContentsMargins(18, 15, 18, 15);
-    cardLayout->setSpacing(13);
-    cardLayout->setAlignment(Qt::AlignVCenter);
+    cardLayout->setContentsMargins(cardPadding, cardPadding, cardPadding, cardPadding);
+    cardLayout->setSpacing(cardSpacing);
 
-    auto *status = new QHBoxLayout;
-    status->setSpacing(12);
-    indicator_.setFixedSize(9, 9);
+    auto *status = new QGridLayout;
+    status->setHorizontalSpacing(12);
+    status->setVerticalSpacing(statusSpacing);
+    status->setColumnStretch(1, 1);
+    indicator_.setFixedSize(8, 8);
     title_.setObjectName("statusTitle");
     title_.setWordWrap(true);
     detail_.setObjectName("detail");
     detail_.setTextFormat(Qt::PlainText);
     detail_.setWordWrap(true);
     detail_.setTextInteractionFlags(Qt::TextSelectableByMouse);
-    auto *message = new QVBoxLayout;
-    message->setSpacing(4);
-    message->addWidget(&title_);
-    message->addWidget(&detail_);
-    auto *marker = new QVBoxLayout;
-    marker->addSpacing(8);
-    marker->addWidget(&indicator_);
-    marker->addStretch();
-    status->addLayout(marker);
-    status->addLayout(message, 1);
+    status->addWidget(&indicator_, 0, 0, Qt::AlignVCenter);
+    status->addWidget(&title_, 0, 1);
+    status->addWidget(&detail_, 1, 1);
+    generationRate_.setObjectName("generationRate");
+    status->addWidget(&generationRate_, 2, 1);
     cardLayout->addLayout(status);
+    cardLayout->addStretch();
 
     auto *actions = new QVBoxLayout(&actions_);
     actions->setContentsMargins(0, 0, 0, 0);
-    actions->setSpacing(12);
+    actions->setSpacing(cardSpacing);
     auto *divider = new QFrame(&actions_);
     divider->setObjectName("divider");
     divider->setFixedHeight(1);
@@ -256,7 +269,7 @@ AssistantView::AssistantView(QWidget *parent) : QWidget(parent), mascot_(new Mas
     actions->addWidget(&shortcut_);
 
     auto *transfer = new QHBoxLayout(&transfer_);
-    transfer->setContentsMargins(0, 2, 0, 2);
+    transfer->setContentsMargins(0, 0, 0, 0);
     transfer->setSpacing(12);
     progress_.setObjectName("progress");
     progress_.setFixedHeight(8);
@@ -279,8 +292,9 @@ AssistantView::AssistantView(QWidget *parent) : QWidget(parent), mascot_(new Mas
     actions->addWidget(&restart_);
     auto *controls = new QHBoxLayout(&controls_);
     controls->setContentsMargins(0, 0, 0, 0);
-    controls->addWidget(&talk_, 1);
+    controls->setSpacing(8);
     controls->addWidget(&cancel_, 1);
+    controls->addWidget(&talk_, 1);
     actions->addWidget(&controls_);
     auto *cancelShortcut = new QShortcut(Qt::Key_Escape, this);
     connect(cancelShortcut, &QShortcut::activated, this, [this] {
@@ -294,19 +308,13 @@ AssistantView::AssistantView(QWidget *parent) : QWidget(parent), mascot_(new Mas
     updateLanguage();
 }
 
-QString AssistantView::waitingPhrase(Language language) const
-{
-    const auto phrase = settings_.value(phraseKey(language)).toString().trimmed();
-    return phrase.isEmpty() ? defaultWaitingPhrase(language) : phrase;
-}
-
 void AssistantView::openSettings()
 {
     QDialog dialog(this);
     dialog.setObjectName("settingsDialog");
     dialog.setMinimumWidth(370);
     auto *layout = new QVBoxLayout(&dialog);
-    layout->setContentsMargins(22, 18, 22, 20);
+    layout->setContentsMargins(24, 20, 24, 24);
     layout->setSpacing(12);
 
     auto *title = new QLabel;
@@ -316,6 +324,7 @@ void AssistantView::openSettings()
     languageLabel->setObjectName("fieldLabel");
     layout->addWidget(languageLabel);
     auto *languages = new QHBoxLayout;
+    languages->setSpacing(16);
     QButtonGroup choices(&dialog);
     auto *french = new QRadioButton("Français");
     auto *english = new QRadioButton("English");
@@ -326,49 +335,36 @@ void AssistantView::openSettings()
     languages->addStretch();
     layout->addLayout(languages);
 
-    auto *phraseLabel = new QLabel;
-    phraseLabel->setObjectName("fieldLabel");
-    auto *phrase = new QLineEdit;
-    phrase->setMaxLength(160);
-    phraseLabel->setBuddy(phrase);
-    auto *hint = new QLabel;
-    hint->setObjectName("settingsHint");
-    hint->setWordWrap(true);
-    layout->addSpacing(2);
-    layout->addWidget(phraseLabel);
-    layout->addWidget(phrase);
-    layout->addWidget(hint);
-
-    auto *buttons = new QDialogButtonBox;
-    auto *cancel = buttons->addButton(QString(), QDialogButtonBox::RejectRole);
-    auto *save = buttons->addButton(QString(), QDialogButtonBox::AcceptRole);
+    auto *buttons = new QHBoxLayout;
+    buttons->setSpacing(8);
+    auto *cancel = new QPushButton(&dialog);
+    auto *save = new QPushButton(&dialog);
     save->setObjectName("saveSettings");
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    save->setDefault(true);
+    cancel->setAutoDefault(false);
+    for (auto *button : {cancel, save}) {
+        button->setCursor(Qt::PointingHandCursor);
+    }
+    buttons->addStretch();
+    buttons->addWidget(cancel);
+    buttons->addWidget(save);
+    connect(save, &QPushButton::clicked, &dialog, &QDialog::accept);
+    connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
     layout->addSpacing(4);
-    layout->addWidget(buttons);
+    layout->addLayout(buttons);
 
     const std::array<Language, 2> languagesById{Language::French, Language::English};
-    std::array<QString, 2> drafts{waitingPhrase(Language::French), waitingPhrase(Language::English)};
     int current = language_ == Language::English ? 1 : 0;
     const auto render = [&] {
         const auto language = languagesById[current];
         title->setText(localized(language, "Paramètres", "Settings"));
         dialog.setWindowTitle(title->text());
         languageLabel->setText(localized(language, "Langue", "Language"));
-        phraseLabel->setText(localized(language, "Phrase d’attente", "Waiting phrase"));
-        phrase->setText(drafts[current]);
-        phrase->setPlaceholderText(defaultWaitingPhrase(language));
-        hint->setText(localized(language,
-            "Laissez le champ vide pour rétablir la phrase par défaut. Elle est aussi utilisée "
-            "le temps de préparer la version audio de votre phrase.",
-            "Leave the field blank to restore the default. It also plays while your custom audio is being prepared."));
         cancel->setText(localized(language, "Annuler", "Cancel"));
         save->setText(localized(language, "Enregistrer", "Save"));
     };
     choices.button(current)->setChecked(true);
     connect(&choices, &QButtonGroup::idClicked, &dialog, [&](int id) {
-        drafts[current] = phrase->text();
         current = id;
         render();
     });
@@ -376,18 +372,8 @@ void AssistantView::openSettings()
     if (dialog.exec() != QDialog::Accepted) {
         return;
     }
-    drafts[current] = phrase->text();
     language_ = languagesById[current];
     settings_.setValue("language", languageCode(language_));
-    for (size_t i = 0; i < drafts.size(); ++i) {
-        const auto value = drafts[i].trimmed();
-        const auto key = phraseKey(languagesById[i]);
-        if (value.isEmpty() || value == defaultWaitingPhrase(languagesById[i])) {
-            settings_.remove(key);
-        } else {
-            settings_.setValue(key, value);
-        }
-    }
     settings_.sync();
     updateLanguage();
     if (preferencesChanged) {
@@ -403,6 +389,7 @@ void AssistantView::updateLanguage()
     progress_.setAccessibleName(localized(language_, "Progression du téléchargement", "Download progress"));
     updateExchange();
     showStatus(status_, statusDetail_, engineAvailable_);
+    setTokensPerSecond(tokensPerSecond_);
 }
 
 void AssistantView::setShortcutAvailable(bool available)
@@ -415,6 +402,7 @@ void AssistantView::setExchange(const QString &question, const QString &answer)
 {
     question_ = question;
     answer_ = answer;
+    exchangeDirty_ = true;
     exchangeButton_.show();
     updateExchange();
 }
@@ -424,13 +412,25 @@ void AssistantView::updateExchange()
     const auto copy = [this](const char *fr, const char *en) { return localized(language_, fr, en); };
     exchangeButton_.setText(exchangeButton_.isChecked() ? copy("Voir la mascotte", "Show mascot")
                                                        : copy("Voir le dernier échange", "Show last exchange"));
-    if (exchangeText_ && !answer_.isEmpty()) {
+    if (exchangeText_ && (exchangeDirty_ || exchangeLanguage_ != language_)) {
+        exchangeDirty_ = false;
+        exchangeLanguage_ = language_;
         exchangeText_->setAccessibleName(copy("Dernier échange", "Last exchange"));
-        const auto text = copy("Question", "Question") + "\n" + question_ + "\n\n" +
-            copy("Réponse", "Answer") + "\n" + answer_;
-        if (exchangeText_->toPlainText() != text) {
-            exchangeText_->setPlainText(text);
-        }
+        exchangeText_->clear();
+        QTextCursor cursor(exchangeText_->document());
+        QTextCharFormat heading;
+        heading.setFontWeight(QFont::DemiBold);
+        heading.setForeground(QColor("#9de3ff"));
+        cursor.insertText(copy("Question", "Question"), heading);
+        cursor.insertBlock(QTextBlockFormat(), QTextCharFormat());
+        cursor.insertText(question_);
+        cursor.insertBlock();
+        cursor.insertBlock(QTextBlockFormat(), heading);
+        cursor.insertText(copy("Réponse", "Answer"));
+        cursor.insertBlock(QTextBlockFormat(), QTextCharFormat());
+        cursor.insertText(answer_);
+        cursor.movePosition(QTextCursor::Start);
+        exchangeText_->setTextCursor(cursor);
     }
 }
 
@@ -438,6 +438,18 @@ void AssistantView::setDownloadProgress(int percent)
 {
     progress_.setValue(percent);
     percent_.setText(QString::number(percent) + " %");
+}
+
+void AssistantView::setTokensPerSecond(double rate)
+{
+    tokensPerSecond_ = rate;
+    const bool english = language_ == Language::English;
+    const QLocale locale(english ? QLocale::English : QLocale::French);
+    generationRate_.setText(rate > 0
+        ? localized(language_, "Génération du texte · %1 tokens/s", "Text generation · %1 tokens/s")
+              .arg(locale.toString(rate, 'f', 1))
+        : QString());
+    generationRate_.setVisible(rate > 0);
 }
 
 void AssistantView::showStatus(Status status, const QString &detail, bool engineAvailable)
@@ -451,24 +463,24 @@ void AssistantView::showStatus(Status status, const QString &detail, bool engine
     QColor accent("#91ddff");
     bool showShortcut = false;
     switch (status) {
-    case Status::Setup:
+    case STATUS_SETUP:
         title = copy("Installer le modèle vocal", "Install the voice model");
         description = copy("Téléchargez LFM3-Omni-2B (1,39 Go) pour parler à T.A.R.S.",
                            "Download LFM3-Omni-2B (1.39 GB) to talk to T.A.R.S.");
         break;
-    case Status::Downloading:
+    case STATUS_DOWNLOADING:
         title = copy("Téléchargement du modèle", "Downloading the model");
         description = "LFM3-Omni-2B";
         break;
-    case Status::DownloadFailed:
+    case STATUS_DOWNLOAD_FAILED:
         title = copy("Téléchargement interrompu", "Download interrupted");
         accent = QColor("#ffaaa2");
         break;
-    case Status::Loading:
+    case STATUS_LOADING:
         title = copy("Chargement du modèle", "Loading the model");
         description = copy("T.A.R.S. démarre LFM3-Omni-2B.", "T.A.R.S. is starting LFM3-Omni-2B.");
         break;
-    case Status::Ready:
+    case STATUS_READY:
         title = copy("Prêt à vous écouter", "Ready to listen");
         if (!shortcutAvailable_) {
             description = copy("Le raccourci Ctrl+Tab est indisponible dans cette session.",
@@ -477,28 +489,28 @@ void AssistantView::showStatus(Status status, const QString &detail, bool engine
         accent = QColor("#82e9ca");
         showShortcut = true;
         break;
-    case Status::Listening:
+    case STATUS_LISTENING:
         title = copy("Micro ouvert", "Microphone on");
         description = copy("L’enregistrement dure jusqu’à 30 secondes.",
                            "Recordings last up to 30 seconds.");
         accent = QColor("#ffba8d");
         showShortcut = true;
         break;
-    case Status::Transcribing:
+    case STATUS_TRANSCRIBING:
         title = copy("Transcription en cours", "Transcribing");
         break;
-    case Status::Answering:
+    case STATUS_ANSWERING:
         title = copy("Réponse en préparation", "Preparing a response");
         break;
-    case Status::Synthesizing:
+    case STATUS_SYNTHESIZING:
         title = copy("Voix en préparation", "Preparing the audio");
         break;
-    case Status::Speaking:
+    case STATUS_SPEAKING:
         title = copy("Lecture de la réponse", "Speaking");
         accent = QColor("#c4b1ff");
         break;
-    case Status::Error:
-        title = copy("T.A.R.S. a rencontré un problème", "T.A.R.S. ran into a problem");
+    case STATUS_ERROR:
+        title = copy("Un problème est survenu", "Something went wrong");
         accent = QColor("#ffaaa2");
         showShortcut = engineAvailable;
         break;
@@ -510,30 +522,36 @@ void AssistantView::showStatus(Status status, const QString &detail, bool engine
     indicator_.setStyleSheet(QString("background: %1; border-radius: 4px;").arg(accent.name()));
     mascot_->setAccent(accent);
 
-    const bool canDownload = status == Status::Setup || status == Status::DownloadFailed;
-    const bool downloading = status == Status::Downloading;
-    shortcutLabel_.setText(status == Status::Listening ? copy("Relâcher pour envoyer", "Release to send")
+    const bool canDownload = status == STATUS_SETUP || status == STATUS_DOWNLOAD_FAILED;
+    const bool downloading = status == STATUS_DOWNLOADING;
+    shortcutLabel_.setText(status == STATUS_LISTENING ? copy("Relâcher pour envoyer", "Release to send")
                                                       : copy("Maintenir pour parler", "Hold to speak"));
     shortcut_.setVisible(showShortcut && shortcutAvailable_);
-    download_.setText(status == Status::DownloadFailed ? copy("Réessayer le téléchargement", "Retry download")
+    download_.setText(status == STATUS_DOWNLOAD_FAILED ? copy("Réessayer le téléchargement", "Retry download")
                                                       : copy("Télécharger le modèle", "Download the model"));
     download_.setVisible(canDownload);
     transfer_.setVisible(downloading);
     cancelDownload_.setText(copy("Annuler le téléchargement", "Cancel download"));
     cancelDownload_.setVisible(downloading);
 
-    const bool canRestart = status == Status::Error && !engineAvailable;
+    const bool canRestart = status == STATUS_ERROR && !engineAvailable;
     restart_.setText(copy("Redémarrer le moteur", "Restart engine"));
     restart_.setVisible(canRestart);
 
-    const bool canTalk = status == Status::Ready || status == Status::Listening ||
-        (status == Status::Error && engineAvailable);
-    const bool canCancel = status == Status::Listening || status == Status::Transcribing ||
-        status == Status::Answering || status == Status::Synthesizing || status == Status::Speaking;
-    talk_.setText(status == Status::Listening ? copy("Envoyer", "Send") : copy("Parler", "Speak"));
+    const bool canTalk = status == STATUS_READY || status == STATUS_LISTENING ||
+        (status == STATUS_ERROR && engineAvailable);
+    const bool canCancel = status == STATUS_LISTENING || status == STATUS_TRANSCRIBING ||
+        status == STATUS_ANSWERING || status == STATUS_SYNTHESIZING || status == STATUS_SPEAKING;
+    talk_.setText(status == STATUS_LISTENING ? copy("Envoyer", "Send") : copy("Parler", "Speak"));
     cancel_.setText(copy("Annuler", "Cancel"));
     talk_.setVisible(canTalk);
     cancel_.setVisible(canCancel);
     controls_.setVisible(canTalk || canCancel);
     actions_.setVisible(canDownload || downloading || canRestart || canTalk || canCancel);
+
+    // Keep the illustration and action row steady through a normal conversation.
+    const int rowHeight = std::max(talk_.sizeHint().height(), cancel_.sizeHint().height());
+    const int messageHeight = title_.fontMetrics().height() + detail_.fontMetrics().height() + 2 * statusSpacing;
+    const int shortcutHeight = shortcutAvailable_ ? shortcut_.sizeHint().height() + cardSpacing : 0;
+    card_->setMinimumHeight(2 * cardPadding + messageHeight + 2 * cardSpacing + 1 + shortcutHeight + rowHeight);
 }
