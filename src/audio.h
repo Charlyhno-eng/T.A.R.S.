@@ -6,7 +6,8 @@ enum { INPUT_RATE = 16000, OUTPUT_RATE = 24000, RECORDING_SECONDS = 30 };
 typedef struct Audio Audio;
 typedef enum { AUDIO_FINISHED, AUDIO_CAPTURE_ERROR, AUDIO_PLAYBACK_ERROR } AudioEvent;
 
-Audio *audio_new(void (*notify)(AudioEvent, gpointer), gpointer data);
+Audio *audio_new(void (*notify)(AudioEvent, gpointer), void (*captured)(const GByteArray *, gpointer),
+                 gpointer data);
 gboolean audio_record(Audio *audio);
 const GByteArray *audio_recording(Audio *audio);
 const GByteArray *audio_stop_recording(Audio *audio);

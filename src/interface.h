@@ -32,7 +32,7 @@ public:
     void setExchange(const QString &question, const QString &answer);
     void setDownloadProgress(int percent);
     void setTokensPerSecond(double rate);
-    void showStatus(Status status, const QString &detail = {}, bool engineAvailable = false);
+    void showStatus(Status status, const QString &detail, bool engineAvailable);
 
 private:
     void openSettings();
@@ -40,7 +40,7 @@ private:
     void updateExchange();
 
     QSettings settings_{"T.A.R.S.", "tars"};
-    Language language_ = Language::French;
+    Language language_;
     Status status_ = STATUS_SETUP;
     QString statusDetail_;
     bool engineAvailable_ = false;

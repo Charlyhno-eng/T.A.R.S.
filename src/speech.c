@@ -32,7 +32,7 @@ guint speech_padded_end(const SpeechRange *range, guint size)
 gsize speech_boundary(const char *text, int limit, gboolean first, gboolean complete)
 {
     int length = g_utf8_strlen(text, -1);
-    int minimum = first ? 10 : limit / 2;
+    int minimum = first ? 4 : limit / 2;
     if (complete && length <= limit)
         return strlen(text);
     if (length <= minimum)
@@ -51,7 +51,7 @@ gsize speech_boundary(const char *text, int limit, gboolean first, gboolean comp
         }
         if (*character == ' ')
             space = i;
-        if (first && i > 40 && strchr(",;:", character[-1]) &&
+        if (first && i >= limit / 2 && strchr(",;:", character[-1]) &&
             g_unichar_isspace(g_utf8_get_char(character)))
             punctuation = i;
     }
@@ -60,21 +60,21 @@ gsize speech_boundary(const char *text, int limit, gboolean first, gboolean comp
     return g_utf8_offset_to_pointer(text, boundary) - text;
 }
 
-char *speech_encode_wav(const GByteArray *pcm)
+char *speech_encode_wav(const guint8 *pcm, guint size)
 {
-    g_autofree guint8 *wave = g_malloc(44 + pcm->len);
+    g_autofree guint8 *wave = g_malloc(44 + size);
     const guint8 header[] = {
         'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ',
         16, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 16, 0,
         'd', 'a', 't', 'a', 0, 0, 0, 0
     };
     memcpy(wave, header, sizeof header);
-    guint32 riff_size = GUINT32_TO_LE(36 + pcm->len), data_size = GUINT32_TO_LE(pcm->len);
+    guint32 riff_size = GUINT32_TO_LE(36 + size), data_size = GUINT32_TO_LE(size);
     guint32 rate = GUINT32_TO_LE(INPUT_RATE), byte_rate = GUINT32_TO_LE(INPUT_RATE * 2);
     memcpy(wave + 4, &riff_size, 4);
     memcpy(wave + 24, &rate, 4);
     memcpy(wave + 28, &byte_rate, 4);
     memcpy(wave + 40, &data_size, 4);
-    memcpy(wave + 44, pcm->data, pcm->len);
-    return g_base64_encode(wave, 44 + pcm->len);
+    memcpy(wave + 44, pcm, size);
+    return g_base64_encode(wave, 44 + size);
 }

@@ -26,9 +26,11 @@
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(json_object, json_object_put)
 
-enum { ENGINE_IDLE_MS = 60000, REQUEST_TIMEOUT_MS = 120000, PREFILL_MS = 40,
-       PREFILL_BYTES = INPUT_RATE * 2 * 160 / 1000, PCM_BYTES_PER_MS = OUTPUT_RATE * 4 / 1000,
-       FIRST_SPEECH_LIMIT = 72, MAX_SPEECH_LIMIT = 192, ANSWER_SLOT = 2 };
+enum { ENGINE_IDLE_MS = 60000, REQUEST_TIMEOUT_MS = 120000,
+       ASR_STEP_BYTES = INPUT_RATE * 2 * 320 / 1000,
+       ASR_LOOKAHEAD_BYTES = INPUT_RATE * 2 * 15 / 1000,
+       PCM_BYTES_PER_MS = OUTPUT_RATE * 4 / 1000,
+       FIRST_SPEECH_LIMIT = 48, MAX_SPEECH_LIMIT = 192, ANSWER_SLOT = 2 };
 typedef enum { IDLE, RECORDING, TRANSCRIBING, RESPONDING, PLAYING } Phase;
 
 typedef struct {
@@ -48,14 +50,15 @@ typedef struct {
     gboolean tray_requested, english, request_english, shortcut_recording;
     gboolean engine_failed, restarting, stopping, engine_available;
     gboolean prefill_attempted, first_segment, answer_ended, playing_answer;
-    guint recording_timer, prefill_timer, idle_timer, startup_timer, timeout;
+    gboolean answer_cached, prefill_english;
+    guint recording_timer, idle_timer, startup_timer, timeout;
     int port, progress, next_speech_limit, speech_chars;
     double rate;
     guint prefilled, speech_received;
     gint64 speech_start, first_pcm;
     SpeechRange range;
     GString *engine_log, *answer_text, *events, *speech, *transcript;
-    GByteArray *recording, *pending_pcm, *voice_chunk;
+    GByteArray *pending_pcm, *voice_chunk;
     char *detail, *question, *previous_question, *previous_answer;
 } Assistant;
 
@@ -171,6 +174,7 @@ static gboolean stop_idle_engine(gpointer data)
 {
     Assistant *app = data;
     app->idle_timer = 0;
+    http_cancel(&app->answer_prefill);
     audio_suspend(app->audio);
     g_clear_object(&app->network);
     g_string_truncate(app->engine_log, 0);
@@ -190,7 +194,6 @@ static void reset(Assistant *app, const char *error)
 {
     app->phase = IDLE;
     g_clear_handle_id(&app->recording_timer, g_source_remove);
-    g_clear_handle_id(&app->prefill_timer, g_source_remove);
     g_clear_handle_id(&app->timeout, g_source_remove);
     transcription_cancel(&app->transcription);
     http_cancel(&app->request);
@@ -199,7 +202,6 @@ static void reset(Assistant *app, const char *error)
     audio_cancel(app->audio);
     app->playing_answer = app->shortcut_recording = app->answer_ended = FALSE;
     g_clear_pointer(&app->question, g_free);
-    g_byte_array_set_size(app->recording, 0);
     g_byte_array_set_size(app->pending_pcm, 0);
     g_byte_array_set_size(app->voice_chunk, 0);
     g_string_truncate(app->speech, 0);
@@ -249,10 +251,26 @@ static char *completion(const char *instruction, const char *input, int tokens, 
 static const char *answer_instruction(gboolean english)
 {
     return localized(english,
-        "Tu es TARS, assistant vocal local. Réponds en français oral avec une première phrase courte et directe. "
-        "Développe si utile. Signale les incertitudes importantes et demande les précisions indispensables. Pas de Markdown.",
-        "You are TARS, a local voice assistant. Answer in spoken English with a short, direct opening sentence. "
+        "You are TARS, a local voice assistant. Answer in spoken French. Start with a direct sentence of at most eight words. "
+        "Elaborate if useful. Flag important uncertainty and ask for essential details. No Markdown.",
+        "You are TARS, a local voice assistant. Answer in spoken English. Start with a direct sentence of at most eight words. "
         "Elaborate if useful. Flag important uncertainty and ask for essential details. No Markdown.");
+}
+
+static void answer_prefill_done(const GError *error, gpointer data)
+{
+    Assistant *app = data;
+    app->answer_cached = !error;
+}
+
+static void warm_answer(Assistant *app, gboolean english)
+{
+    if (app->answer_prefill || (app->answer_cached && app->prefill_english == english))
+        return;
+    app->prefill_english = english;
+    app->answer_cached = FALSE;
+    g_autofree char *body = completion(answer_instruction(english), "\"?\"", 1, ANSWER_SLOT, FALSE);
+    post(app, &app->answer_prefill, "/v1/chat/completions", body, NULL, answer_prefill_done);
 }
 
 static json_object *first_choice(json_object *json)
@@ -287,10 +305,13 @@ static void transcript_done(const GError *error, gpointer data)
 
 static void transcribe(Assistant *app)
 {
-    g_autofree char *wave = speech_encode_wav(app->recording);
+    // The stopped capture remains available until reset.
+    const GByteArray *pcm = audio_recording(app->audio);
+    guint size = speech_padded_end(&app->range, pcm->len) - app->range.begin;
+    g_autofree char *wave = speech_encode_wav(pcm->data + app->range.begin, size);
     g_autofree char *input = g_strdup_printf("[{\"type\":\"input_audio\",\"input_audio\":"
                                              "{\"data\":\"%s\",\"format\":\"wav\"}}]", wave);
-    int tokens = CLAMP(32 + app->recording->len / (INPUT_RATE * 2 / 8), 48, 256);
+    int tokens = CLAMP(32 + size / (INPUT_RATE * 2 / 8), 48, 256);
     const char *instruction = localized(app->request_english, "Perform ASR in French.", "Perform ASR in English.");
     g_autofree char *body = completion(instruction, input, tokens, -1, FALSE);
     post(app, &app->request, "/v1/chat/completions", body, receive_transcript, transcript_done);
@@ -300,7 +321,6 @@ static void transcribe(Assistant *app)
 static void prefill_done(const char *text, gpointer data)
 {
     Assistant *app = data;
-    g_clear_handle_id(&app->prefill_timer, g_source_remove);
     if (app->phase == TRANSCRIBING && !app->request) {
         if (text && *text)
             accept_transcript(app, text);
@@ -309,13 +329,14 @@ static void prefill_done(const char *text, gpointer data)
     }
 }
 
-static gboolean prefill_recording(gpointer data)
+static void prefill_recording(const GByteArray *pcm, gpointer data)
 {
     Assistant *app = data;
-    const GByteArray *pcm = audio_recording(app->audio);
+    if (app->phase != RECORDING || !app->port)
+        return;
     speech_measure(&app->range, pcm);
     if (!app->range.end)
-        return G_SOURCE_CONTINUE;
+        return;
     if (!app->prefill_attempted) {
         transcription_start(&app->transcription, network(app), app->port, app->key,
                             language_code(app->request_english), prefill_done, app);
@@ -323,16 +344,18 @@ static gboolean prefill_recording(gpointer data)
     }
     guint until = speech_padded_end(&app->range, pcm->len);
     guint offset = app->range.begin + app->prefilled;
-    if (until >= offset + PREFILL_BYTES &&
-        transcription_send(app->transcription, pcm->data + offset, until - offset, FALSE))
-        app->prefilled = until - app->range.begin;
-    return G_SOURCE_CONTINUE;
+    // The encoder processes 32 mel frames per step with 15 ms of initial lookahead.
+    guint next = offset + ASR_STEP_BYTES + (app->prefilled ? 0 : ASR_LOOKAHEAD_BYTES);
+    if (until >= next) {
+        guint end = until - (until - next) % ASR_STEP_BYTES;
+        if (transcription_send(app->transcription, pcm->data + offset, end - offset, FALSE))
+            app->prefilled = end - app->range.begin;
+    }
 }
 
 static void stop_recording(Assistant *app)
 {
     g_clear_handle_id(&app->recording_timer, g_source_remove);
-    g_clear_handle_id(&app->prefill_timer, g_source_remove);
     http_cancel(&app->answer_prefill);
     app->shortcut_recording = FALSE;
     const GByteArray *pcm = audio_stop_recording(app->audio);
@@ -342,8 +365,6 @@ static void stop_recording(Assistant *app)
                              "No speech detected. Check your microphone and try again."));
         return;
     }
-    guint end = speech_padded_end(&app->range, pcm->len);
-    g_byte_array_append(app->recording, pcm->data + app->range.begin, end - app->range.begin);
     if (app->request_english != app->english) {
         transcription_cancel(&app->transcription);
         app->request_english = app->english;
@@ -352,8 +373,9 @@ static void stop_recording(Assistant *app)
     app->phase = TRANSCRIBING;
     status(app, STATUS_TRANSCRIBING, NULL, FALSE);
     if (app->transcription) {
-        guint sent = app->prefilled;
-        transcription_send(app->transcription, app->recording->data + sent, app->recording->len - sent, TRUE);
+        guint end = speech_padded_end(&app->range, pcm->len);
+        guint sent = app->range.begin + app->prefilled;
+        transcription_send(app->transcription, pcm->data + sent, end - sent, TRUE);
         arm_timeout(app);
     } else if (app->port) {
         transcribe(app);
@@ -386,7 +408,7 @@ static void record(Assistant *app, gboolean from_shortcut)
     status(app, STATUS_LISTENING, NULL, FALSE);
     app->recording_timer = g_timeout_add(RECORDING_SECONDS * 1000, recording_limit, app);
     if (app->port)
-        app->prefill_timer = g_timeout_add(PREFILL_MS, prefill_recording, app);
+        warm_answer(app, app->request_english);
     else
         start_engine(app);
 }
@@ -456,6 +478,8 @@ static void answer_done(const GError *error, gpointer data)
                              "The model returned no complete answer. Try again."));
         return;
     }
+    app->answer_cached = TRUE;
+    app->prefill_english = app->request_english;
     g_free(app->previous_question);
     g_free(app->previous_answer);
     app->previous_question = g_strdup(app->question);
@@ -468,7 +492,6 @@ static void answer_done(const GError *error, gpointer data)
 
 static void accept_transcript(Assistant *app, const char *text)
 {
-    g_byte_array_set_size(app->recording, 0);
     if (!text || !*text) {
         reset(app, localized(app->english, "Aucune parole reconnue. Réessayez.",
                              "No speech was recognized. Try again."));
@@ -476,6 +499,7 @@ static void accept_transcript(Assistant *app, const char *text)
     }
     app->question = g_strdup(text);
     app->phase = RESPONDING;
+    app->answer_cached = FALSE;
     app->first_segment = TRUE;
     app->rate = 0;
     publish_rate(app);
@@ -488,9 +512,9 @@ static void accept_transcript(Assistant *app, const char *text)
 
 static void start_playback(Assistant *app, gboolean allow_short)
 {
-    gint64 elapsed = app->first_pcm ? (g_get_monotonic_time() - app->first_pcm) / 1000 : 0;
-    guint buffered = app->pending_pcm->len / PCM_BYTES_PER_MS;
-    gboolean enough = buffered >= 700 || (buffered >= 160 && buffered >= elapsed + 80);
+    gint64 elapsed_ms = app->first_pcm ? (g_get_monotonic_time() - app->first_pcm) / 1000 : 0;
+    guint buffered_ms = app->pending_pcm->len / PCM_BYTES_PER_MS;
+    gboolean enough = buffered_ms >= 700 || (buffered_ms >= 120 && buffered_ms >= elapsed_ms + 60);
     if (app->playing_answer || !app->pending_pcm->len || (!allow_short && !enough))
         return;
     if (!audio_play(app->audio, app->pending_pcm->data, app->pending_pcm->len, app->phase == PLAYING)) {
@@ -610,17 +634,14 @@ static void engine_line(char *line, gpointer data)
     if (app->phase == TRANSCRIBING) {
         transcribe(app);
     } else if (app->phase == RECORDING) {
-        prefill_recording(app);
-        app->prefill_timer = g_timeout_add(PREFILL_MS, prefill_recording, app);
-        // A one-token completion caches the shared instructions while the user is still speaking.
-        g_autofree char *body = completion(answer_instruction(app->request_english), "\"?\"", 1,
-                                           ANSWER_SLOT, FALSE);
-        post(app, &app->answer_prefill, "/v1/chat/completions", body, NULL, NULL);
+        prefill_recording(audio_recording(app->audio), app);
+        warm_answer(app, app->request_english);
     } else if (app->phase == IDLE) {
         if (app->restarting) {
             app->restarting = FALSE;
             status(app, STATUS_READY, NULL, FALSE);
         }
+        warm_answer(app, app->english);
         arm_idle(app);
     }
 }
@@ -668,6 +689,7 @@ static void start_engine(Assistant *app)
     if (app->engine.child)
         return;
     app->engine_failed = FALSE;
+    app->answer_cached = FALSE;
     g_string_truncate(app->engine_log, 0);
     g_autoptr(GSubprocessLauncher) launcher =
         g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
@@ -762,7 +784,7 @@ static void start_window(Assistant *app, gboolean hidden)
                           hidden ? "--background" : NULL, NULL};
     g_autoptr(GError) error = NULL;
     if (!process_start(&app->window, launcher, args, &error)) {
-        g_printerr("T.A.R.S. : %s\n", error->message);
+        g_printerr("T.A.R.S.: %s\n", error->message);
         app->exit_code = 1;
         g_main_loop_quit(app->loop);
     }
@@ -775,6 +797,9 @@ static void open_window(gpointer data)
         window_send(app, "{\"open\":true}\n");
     else
         start_window(app, FALSE);
+    if (!app->exit_code && app->phase == IDLE && !app->port && !app->engine_failed &&
+        model_installed(app->model))
+        start_engine(app);
 }
 
 static void menu_exited(int code, gpointer data)
@@ -827,7 +852,7 @@ static int activate_running(GSocketAddress *address)
             return 0;
         g_usleep(50000);
     }
-    g_printerr("T.A.R.S. est déjà ouvert.\n");
+    g_printerr("T.A.R.S. is already running.\n");
     return 0;
 }
 
@@ -863,7 +888,6 @@ static void free_app(Assistant *app)
     g_string_free(app->events, TRUE);
     g_string_free(app->speech, TRUE);
     g_string_free(app->transcript, TRUE);
-    g_byte_array_unref(app->recording);
     g_byte_array_unref(app->pending_pcm);
     g_byte_array_unref(app->voice_chunk);
 }
@@ -886,7 +910,7 @@ int main(int argc, char **argv)
     // Keep the lock in a stable inode across restarts.
     int lock = open(lock_path, O_CREAT | O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (lock < 0) {
-        g_printerr("Impossible de verrouiller la session T.A.R.S.\n");
+        g_printerr("Could not lock the T.A.R.S. session.\n");
         return 1;
     }
     if (flock(lock, LOCK_EX | LOCK_NB) < 0) {
@@ -905,7 +929,7 @@ int main(int argc, char **argv)
         G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, NULL, NULL, NULL);
     umask(previous_mask);
     if (!listening) {
-        g_printerr("Impossible d’ouvrir la session T.A.R.S.\n");
+        g_printerr("Could not open the T.A.R.S. session.\n");
         close(lock);
         return 1;
     }
@@ -914,7 +938,7 @@ int main(int argc, char **argv)
     g_autofree char *directory = g_path_get_dirname(executable ? executable : argv[0]);
     g_autofree char *models = g_build_filename(directory, "models", NULL);
     if (g_mkdir_with_parents(models, 0755) < 0) {
-        g_printerr("Impossible de créer le dossier models/.\n");
+        g_printerr("Could not create the models/ directory.\n");
         unlink(socket_path);
         close(lock);
         return 1;
@@ -927,7 +951,7 @@ int main(int argc, char **argv)
         .key = g_uuid_string_random(), .model = model_new(models),
         .engine_log = g_string_new(NULL), .answer_text = g_string_new(NULL),
         .events = g_string_new(NULL), .speech = g_string_new(NULL), .transcript = g_string_new(NULL),
-        .recording = g_byte_array_new(), .pending_pcm = g_byte_array_new(), .voice_chunk = g_byte_array_new(),
+        .pending_pcm = g_byte_array_new(), .voice_chunk = g_byte_array_new(),
         .window = {.line = window_command, .exit = window_exited, .data = &app},
         .engine = {.line = engine_line, .exit = engine_exited, .data = &app},
         .menu = {.exit = menu_exited, .data = &app},
@@ -937,15 +961,18 @@ int main(int argc, char **argv)
         g_autofree char *icon = g_build_filename(directory, "tray-icon.argb", NULL);
         app.tray = tray_start(icon, open_window, open_menu, &app);
     }
-    app.audio = audio_new(audio_event, &app);
+    app.audio = audio_new(audio_event, prefill_recording, &app);
     app.shortcut = shortcut_grab(shortcut_event, &app);
     reload_preferences(&app);
     status(&app, model_installed(app.model) ? STATUS_READY : STATUS_SETUP, NULL, FALSE);
     g_signal_connect(server, "incoming", G_CALLBACK(activate_instance), &app);
     guint interrupt = g_unix_signal_add(SIGINT, quit_signal, loop);
     guint terminate = g_unix_signal_add(SIGTERM, quit_signal, loop);
-    if (!background || !app.tray)
+    if (!background) {
+        open_window(&app);
+    } else if (!app.tray) {
         start_window(&app, background);
+    }
     if (!app.exit_code)
         g_main_loop_run(loop);
     g_source_remove(interrupt);

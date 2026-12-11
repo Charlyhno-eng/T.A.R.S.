@@ -57,12 +57,12 @@ cat > "$launcher" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=T.A.R.S.
-Comment=Assistant vocal local en français
+Comment=Local voice assistant
 Exec="$executable" --tray
 Icon=$icon
 Terminal=false
 Categories=Utility;
-Keywords=TARS;assistant;voix;
+Keywords=TARS;assistant;voice;
 StartupWMClass=tars
 DESKTOP
 
@@ -71,11 +71,11 @@ if [ ! -e "$autostart" ]; then
 [Desktop Entry]
 Type=Application
 Name=T.A.R.S.
-Comment=Assistant vocal local en arrière-plan
+Comment=Local voice assistant running in the background
 Exec="$executable" --background
 Icon=$icon
 Terminal=false
 DESKTOP
 fi
 
-printf 'T.A.R.S. est installé. Lancez-le depuis le menu des applications.\n'
+printf 'T.A.R.S. is installed. Launch it from the application menu.\n'

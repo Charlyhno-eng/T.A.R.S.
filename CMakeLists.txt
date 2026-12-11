@@ -43,10 +43,69 @@ if(mtmd_audio_source STREQUAL mtmd_clip_source)
 endif()
 set(mtmd_audio_clip "${CMAKE_CURRENT_BINARY_DIR}/mtmd-audio-clip.cpp")
 file(CONFIGURE OUTPUT "${mtmd_audio_clip}" CONTENT "${mtmd_audio_source}" @ONLY)
+
+# Publish each standalone LFM3 streaming frame before advancing the backbone.
+# The feedback embedding is needed to generate the following frame.
+set(tars_gen_source "${llama_cpp_SOURCE_DIR}/tools/mtmd/mtmd-helper-gen.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${tars_gen_source}")
+file(READ "${tars_gen_source}" tars_gen_original)
+string(REPLACE [=[        prompt_pos = 0;
+        hist.clear();]=] [=[        prompt_pos = 0;
+        feedback_pending = false;
+        hist.clear();]=] tars_gen_reset "${tars_gen_original}")
+string(REPLACE [=[        const bool interleaving = mode == MODE_MIXED;
+        if (next_is_text()) {]=] [=[        if (feedback_pending) {
+            if (!decode_feedback(fb_buf.data())) {
+                return 1;
+            }
+            feedback_pending = false;
+            h_state_in = llama_get_embeddings_ith(lctx, -1);
+        }
+        const bool interleaving = mode == MODE_MIXED;
+        if (next_is_text()) {]=] tars_gen_start "${tars_gen_reset}")
+string(REPLACE [=[            decode_embd_batch batch_embd(const_cast<float *>(fb), 1, 1, n_embd);
+            batch_embd.set_position_normal(pos, seq_id);
+            batch_embd.logits[0] = 1;
+            if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_embd.render(lctx, 0, 1)) != 0) {
+                LOG_ERR("mtmd_helper_gen_audio: decode failed\n");
+                return 1;
+            }
+            pos++;]=] [=[            if (!continuing && stream) {
+                feedback_pending = true;
+                h_state_buf.assign(h_state_in, h_state_in + n_embd);
+                *h_state_out = h_state_buf.data();
+                return 0;
+            }
+            if (!decode_feedback(fb)) {
+                return 1;
+            }]=] tars_gen_step "${tars_gen_start}")
+string(REPLACE [=[    static constexpr int   schedule[]  = { 4, 4, 4 }; // codebooks revealed per depthformer pass
+]=] [=[    static constexpr int   schedule[]  = { 4, 4, 4 }; // codebooks revealed per depthformer pass
+
+    bool feedback_pending = false;
+
+    bool decode_feedback(const float * fb) {
+        decode_embd_batch batch_embd(const_cast<float *>(fb), 1, 1, n_embd);
+        batch_embd.set_position_normal(pos, seq_id);
+        batch_embd.logits[0] = 1;
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_embd.render(lctx, 0, 1)) != 0) {
+            LOG_ERR("mtmd_helper_gen_audio: decode failed\n");
+            return false;
+        }
+        pos++;
+        return true;
+    }
+]=] tars_gen_patched "${tars_gen_step}")
+if(tars_gen_reset STREQUAL tars_gen_original OR tars_gen_start STREQUAL tars_gen_reset OR
+   tars_gen_step STREQUAL tars_gen_start OR tars_gen_patched STREQUAL tars_gen_step)
+    message(FATAL_ERROR "Could not move LFM3 feedback decoding after audio delivery in the pinned llama.cpp.")
+endif()
+set(tars_gen_cpp "${CMAKE_CURRENT_BINARY_DIR}/tars-mtmd-helper-gen.cpp")
+file(CONFIGURE OUTPUT "${tars_gen_cpp}" CONTENT "${tars_gen_patched}" @ONLY)
 get_target_property(mtmd_sources mtmd SOURCES)
-list(REMOVE_ITEM mtmd_sources clip.cpp)
-set_property(TARGET mtmd PROPERTY SOURCES "${mtmd_sources};${mtmd_audio_clip}")
-set_source_files_properties("${mtmd_audio_clip}" TARGET_DIRECTORY mtmd
+list(REMOVE_ITEM mtmd_sources clip.cpp mtmd-helper-gen.cpp)
+set_property(TARGET mtmd PROPERTY SOURCES "${mtmd_sources};${mtmd_audio_clip};${tars_gen_cpp}")
+set_source_files_properties("${mtmd_audio_clip}" "${tars_gen_cpp}" TARGET_DIRECTORY mtmd
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 # LFM3 TTS predicts codec frames from hidden states and skips text sampling.
@@ -104,6 +163,28 @@ list(REMOVE_ITEM tars_server_sources server-context.cpp)
 set_property(TARGET server-context PROPERTY SOURCES "${tars_server_sources};${tars_server_cpp}")
 target_include_directories(server-context PRIVATE "${llama_cpp_SOURCE_DIR}/tools/server")
 
+# The LFM3 voice pipeline marks the positions it reads. With unpooled embeddings,
+# computing hidden states and vocabulary logits for the other positions is unnecessary.
+set(tars_context_source "${llama_cpp_SOURCE_DIR}/src/llama-context.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${tars_context_source}")
+file(READ "${tars_context_source}" tars_context_original)
+string(REPLACE [=[    // when computing embeddings, all tokens are output
+    const bool output_all   = cparams.embeddings;]=] [=[    // Causal LFM3 voice batches mark the unpooled outputs they use.
+    const bool selective_lfm3 = model.arch == LLM_ARCH_LFM3 && cparams.causal_attn &&
+                                cparams.pooling_type == LLAMA_POOLING_TYPE_NONE;
+    const bool output_all = cparams.embeddings && !selective_lfm3;]=]
+    tars_context_patched "${tars_context_original}")
+if(tars_context_patched STREQUAL tars_context_original)
+    message(FATAL_ERROR "Could not tune the pinned llama.cpp LFM3 outputs.")
+endif()
+set(tars_context_cpp "${CMAKE_CURRENT_BINARY_DIR}/tars-llama-context.cpp")
+file(CONFIGURE OUTPUT "${tars_context_cpp}" CONTENT "${tars_context_patched}" @ONLY)
+get_target_property(tars_llama_sources llama SOURCES)
+list(REMOVE_ITEM tars_llama_sources llama-context.cpp)
+set_property(TARGET llama PROPERTY SOURCES "${tars_llama_sources};${tars_context_cpp}")
+set_source_files_properties("${tars_context_cpp}" TARGET_DIRECTORY llama
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+
 add_executable(tars
     src/main.c src/audio.c src/http.c src/model.c src/process.c src/shortcut.c
     src/speech.c src/transcription.c src/tray.c)
@@ -124,7 +205,7 @@ target_compile_options(tars-window PRIVATE -Wall -Wextra -Wpedantic)
 add_dependencies(tars llama-server tars-window)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
-    message(FATAL_ERROR "Utilisez un dossier de compilation séparé, par exemple build/.")
+    message(FATAL_ERROR "Use a separate build directory such as build/.")
 endif()
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/models")
 file(CREATE_LINK "${CMAKE_CURRENT_SOURCE_DIR}/models" "${CMAKE_CURRENT_BINARY_DIR}/models" SYMBOLIC)

@@ -14,13 +14,16 @@ struct Audio {
     gboolean recording, playing, prepare, complete;
     AudioEvent event;
     void (*notify)(AudioEvent, gpointer);
+    void (*captured)(const GByteArray *, gpointer);
     gpointer data;
 };
 
-Audio *audio_new(void (*notify)(AudioEvent, gpointer), gpointer data)
+Audio *audio_new(void (*notify)(AudioEvent, gpointer), void (*captured)(const GByteArray *, gpointer),
+                 gpointer data)
 {
     Audio *audio = g_new0(Audio, 1);
     audio->notify = notify;
+    audio->captured = captured;
     audio->data = data;
     return audio;
 }
@@ -110,8 +113,12 @@ static void capture_ready(pa_stream *stream, size_t bytes, void *data)
 {
     (void)stream;
     (void)bytes;
-    if (!read_capture(data))
-        fail(data, TRUE);
+    Audio *audio = data;
+    guint before = audio->input->len;
+    if (!read_capture(audio))
+        fail(audio, TRUE);
+    else if (audio->input->len > before)
+        audio->captured(audio->input, audio->data);
 }
 
 static void playback_drained(pa_stream *stream, int success, void *data)
@@ -173,7 +180,8 @@ static gboolean open_stream(Audio *audio, gboolean capture)
         pa_stream_set_read_callback(*stream, capture_ready, audio);
         return pa_stream_connect_record(*stream, NULL, &attributes, PA_STREAM_ADJUST_LATENCY) == 0;
     }
-    attributes.tlength = OUTPUT_RATE * 4 / 20;
+    // The service buffers the first PCM samples before writing to this stream.
+    attributes.tlength = OUTPUT_RATE * 4 / 50;
     pa_stream_set_write_callback(*stream, playback_ready, audio);
     return pa_stream_connect_playback(*stream, NULL, &attributes, PA_STREAM_ADJUST_LATENCY,
                                       NULL, NULL) == 0;

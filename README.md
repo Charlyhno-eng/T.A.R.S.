@@ -2,11 +2,11 @@
 
 # T.A.R.S.
 
-T.A.R.S. est un assistant vocal local pour Linux X11. Il utilise [LFM3-Omni-2B de Liquid AI](https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF) pour transcrire vos questions, générer les réponses et les lire à voix haute. Maintenez **Ctrl+Tab** pour parler, puis relâchez pour envoyer. Le raccourci fonctionne même quand la fenêtre est fermée.
+T.A.R.S. is a local voice assistant for Linux X11. It uses [Liquid AI’s LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF) to transcribe your questions, generate answers, and read them aloud. Hold **Ctrl+Tab** to speak, then release it to send. The shortcut works even when the window is closed.
 
 ## Installation
 
-Depuis la racine du dépôt, sur Linux Mint 22 ou Ubuntu 24.04 (AVX2 requis sur x86-64).
+Run these commands from the repository root on Linux Mint 22 or Ubuntu 24.04. AVX2 is required on x86-64.
 
 ```sh
 sudo apt install build-essential cmake qt6-base-dev libx11-dev libpulse-dev libglib2.0-dev libsoup-3.0-dev libjson-c-dev libpango1.0-dev pkg-config ca-certificates
@@ -18,12 +18,14 @@ tar -xzf "build/$package.tar.gz" -C build
 "build/$package/install.sh"
 ```
 
-## Exécution
+## Running T.A.R.S.
 
-Lancez **T.A.R.S.** depuis le menu des applications ou dans un terminal.
+Launch **T.A.R.S.** from the application menu or from a terminal.
 
 ```sh
 "${XDG_DATA_HOME:-$HOME/.local/share}/tars/tars" --tray
 ```
 
-Au premier lancement, cliquez sur **Télécharger le modèle** si nécessaire. Aux prochaines ouvertures de session, T.A.R.S. démarre dans la zone de notification du tableau de bord. Cliquez sur l’icône pour afficher la fenêtre ou maintenez **Ctrl+Tab** pour parler directement.
+On first launch, use the download button if the model is missing. The interface defaults to French. Use the gear icon to open the language settings and switch to English.
+
+On subsequent logins, T.A.R.S. starts in the system tray. Click the tray icon to open the window, or hold **Ctrl+Tab** to speak.

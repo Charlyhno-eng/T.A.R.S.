@@ -170,13 +170,15 @@ private:
     QColor accent_{"#91ddff"};
 };
 
-AssistantView::AssistantView(QWidget *parent) : QWidget(parent), mascot_(new Mascot(this))
+AssistantView::AssistantView(QWidget *parent)
+    : QWidget(parent),
+      language_(settings_.value("language").toString() == "en" ? Language::English : Language::French),
+      mascot_(new Mascot(this))
 {
     setObjectName("assistant");
     setAttribute(Qt::WA_StyledBackground);
     setStyleSheet(interfaceStyle);
     setMinimumWidth(380);
-    language_ = settings_.value("language").toString() == "en" ? Language::English : Language::French;
 
     auto *layout = new QVBoxLayout(this);
     layout->setSizeConstraint(QLayout::SetMinimumSize);
@@ -435,7 +437,7 @@ void AssistantView::updateExchange()
         QTextCharFormat heading;
         heading.setFontWeight(QFont::DemiBold);
         heading.setForeground(QColor("#9de3ff"));
-        cursor.insertText(copy("Question", "Question"), heading);
+        cursor.insertText("Question", heading);
         cursor.insertBlock(QTextBlockFormat(), QTextCharFormat());
         cursor.insertText(question_);
         cursor.insertBlock();
