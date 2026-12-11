@@ -53,8 +53,12 @@ int main(int argc, char **argv)
 
     QMenu menu;
     QSystemTrayIcon tray(app.windowIcon());
-    if (arguments.contains("--tray") && QSystemTrayIcon::isSystemTrayAvailable()) {
+    if (arguments.contains("--tray")) {
         app.setQuitOnLastWindowClosed(false);
+        QObject::connect(&app, &QApplication::lastWindowClosed, &app, [] {
+            if (!QSystemTrayIcon::isSystemTrayAvailable())
+                QCoreApplication::quit();
+        });
         tray.setToolTip(window.windowTitle());
         auto *open = menu.addAction(QString(), &window, reopen);
         auto *quit = menu.addAction(QString(), &app, [] { QCoreApplication::exit(2); });
@@ -124,6 +128,7 @@ int main(int argc, char **argv)
         input.remove(0, start);
     });
     send("ready");
-    window.show();
+    if (!arguments.contains("--background"))
+        window.show();
     return app.exec();
 }

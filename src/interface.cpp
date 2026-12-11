@@ -4,6 +4,7 @@
 #include <QDialog>
 #include <QFrame>
 #include <QGridLayout>
+#include <QIcon>
 #include <QLocale>
 #include <QPainter>
 #include <QPlainTextEdit>
@@ -48,6 +49,8 @@ constexpr auto interfaceStyle = R"(
     QPushButton:hover, QPushButton:checked { background: #203047; }
     QPushButton:pressed { background: #2a3d55; }
     QPushButton:focus, QPlainTextEdit:focus { border-color: #9de3ff; }
+    QPushButton[iconOnly="true"] { padding: 0; }
+    QPushButton[iconOnly="true"]:checked { border-color: #9de3ff; }
     QPlainTextEdit#exchange {
         padding: 14px; font-size: 14px; selection-background-color: #2c5e7d;
     }
@@ -189,19 +192,26 @@ AssistantView::AssistantView(QWidget *parent) : QWidget(parent), mascot_(new Mas
     subtitle_.setObjectName("subtitle");
     header->addWidget(brand, 0, 0);
     header->addWidget(&subtitle_, 1, 0, Qt::AlignVCenter);
-    settingsButton_.setCursor(Qt::PointingHandCursor);
-    connect(&settingsButton_, &QPushButton::clicked, this, &AssistantView::openSettings);
-    header->addWidget(&settingsButton_, 0, 1, Qt::AlignRight | Qt::AlignVCenter);
-    layout->addLayout(header);
-    auto *exchangeLayout = new QVBoxLayout;
-    exchangeLayout->setSpacing(8);
-    content_.addWidget(mascot_);
-    exchangeLayout->addWidget(&content_, 1);
-    exchangeButton_.setCursor(Qt::PointingHandCursor);
+    auto *headerActions = new QHBoxLayout;
+    headerActions->setSpacing(8);
+    for (auto *button : {&exchangeButton_, &settingsButton_}) {
+        button->setProperty("iconOnly", true);
+        button->setCursor(Qt::PointingHandCursor);
+        button->setFixedSize(36, 36);
+        button->setIconSize(QSize(20, 20));
+        headerActions->addWidget(button);
+    }
+    exchangeButton_.setIcon(QIcon(":/assets/exchange.png"));
     exchangeButton_.setCheckable(true);
     exchangeButton_.hide();
-    exchangeLayout->addWidget(&exchangeButton_, 0, Qt::AlignRight);
-    layout->addLayout(exchangeLayout, 1);
+    settingsButton_.setIcon(QIcon(":/assets/settings.png"));
+    connect(&settingsButton_, &QPushButton::clicked, this, &AssistantView::openSettings);
+    header->addLayout(headerActions, 0, 1);
+    header->setAlignment(headerActions, Qt::AlignRight | Qt::AlignVCenter);
+    layout->addLayout(header);
+
+    content_.addWidget(mascot_);
+    layout->addWidget(&content_, 1);
     connect(&exchangeButton_, &QPushButton::toggled, this, [this](bool show) {
         if (show && !exchangeText_) {
             exchangeText_ = new QPlainTextEdit;
@@ -384,7 +394,9 @@ void AssistantView::openSettings()
 void AssistantView::updateLanguage()
 {
     subtitle_.setText(localized(language_, "Assistant vocal local", "Local voice assistant"));
-    settingsButton_.setText(localized(language_, "Paramètres", "Settings"));
+    const auto settingsLabel = localized(language_, "Paramètres", "Settings");
+    settingsButton_.setToolTip(settingsLabel);
+    settingsButton_.setAccessibleName(settingsLabel);
     mascot_->setAccessibleName(localized(language_, "Mascotte de T.A.R.S.", "T.A.R.S. mascot"));
     progress_.setAccessibleName(localized(language_, "Progression du téléchargement", "Download progress"));
     updateExchange();
@@ -410,8 +422,10 @@ void AssistantView::setExchange(const QString &question, const QString &answer)
 void AssistantView::updateExchange()
 {
     const auto copy = [this](const char *fr, const char *en) { return localized(language_, fr, en); };
-    exchangeButton_.setText(exchangeButton_.isChecked() ? copy("Voir la mascotte", "Show mascot")
-                                                       : copy("Voir le dernier échange", "Show last exchange"));
+    const auto exchangeLabel = exchangeButton_.isChecked() ? copy("Voir la mascotte", "Show mascot")
+                                                           : copy("Voir le dernier échange", "Show last exchange");
+    exchangeButton_.setToolTip(exchangeLabel);
+    exchangeButton_.setAccessibleName(exchangeLabel);
     if (exchangeText_ && (exchangeDirty_ || exchangeLanguage_ != language_)) {
         exchangeDirty_ = false;
         exchangeLanguage_ = language_;

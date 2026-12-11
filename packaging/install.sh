@@ -11,14 +11,10 @@ autostart="$config/autostart/tars.desktop"
 # Exec has its own quoting rules on top of the desktop file's string escaping.
 executable=$(printf '%s' "$app/tars" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')
 
-remove_legacy_autostart() {
+if [ "$#" -eq 1 ] && [ "$1" = "--uninstall" ]; then
     if [ -f "$autostart" ] && grep -Fxq "Exec=\"$executable\" --background" "$autostart"; then
         rm -- "$autostart"
     fi
-}
-
-if [ "$#" -eq 1 ] && [ "$1" = "--uninstall" ]; then
-    remove_legacy_autostart
     rm -f -- "$launcher" "$app/tars" "$app/bin/llama-server" "$app/tars-mascot.png" "$app/tray-icon.argb" \
         "$app/LICENSE" "$app/LICENSE.llama.cpp" "$app/LICENSE.cpp-httplib" "$app/install.sh" "$app/bin/tars-window"
     rmdir -- "$app/bin" "$app" 2>/dev/null || true
@@ -54,6 +50,7 @@ install -Dm644 -- "$bundle/LICENSE.llama.cpp" "$app/LICENSE.llama.cpp"
 install -Dm644 -- "$bundle/LICENSE.cpp-httplib" "$app/LICENSE.cpp-httplib"
 install -Dm755 -- "$bundle/install.sh" "$app/install.sh"
 mkdir -p -- "$data/applications"
+mkdir -p -- "$config/autostart"
 
 icon=$(printf '%s' "$app/tars-mascot.png" | sed 's/\\/\\\\/g')
 cat > "$launcher" <<DESKTOP
@@ -68,5 +65,17 @@ Categories=Utility;
 Keywords=TARS;assistant;voix;
 StartupWMClass=tars
 DESKTOP
-remove_legacy_autostart
-printf 'T.A.R.S. is installed. Open it from your application menu.\n'
+
+if [ ! -e "$autostart" ]; then
+    cat > "$autostart" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=T.A.R.S.
+Comment=Assistant vocal local en arrière-plan
+Exec="$executable" --background
+Icon=$icon
+Terminal=false
+DESKTOP
+fi
+
+printf 'T.A.R.S. est installé. Lancez-le depuis le menu des applications.\n'

@@ -117,7 +117,7 @@ set_target_properties(tars-window PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_C
 target_link_libraries(tars-window PRIVATE Qt6::Widgets)
 qt_add_resources(tars-window "visuals"
     PREFIX "/"
-    FILES assets/tars-mascot.png
+    FILES assets/tars-mascot.png assets/exchange.png assets/settings.png
 )
 target_compile_features(tars-window PRIVATE cxx_std_17)
 target_compile_options(tars-window PRIVATE -Wall -Wextra -Wpedantic)

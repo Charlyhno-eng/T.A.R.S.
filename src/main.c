@@ -753,22 +753,28 @@ static void window_exited(int code, gpointer data)
     }
 }
 
-static void open_window(gpointer data)
+static void start_window(Assistant *app, gboolean hidden)
 {
-    Assistant *app = data;
-    if (app->window.child) {
-        window_send(app, "{\"open\":true}\n");
-        return;
-    }
     g_autoptr(GSubprocessLauncher) launcher =
         g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE);
-    const char *args[] = {app->window_path, app->tray_requested && !app->tray ? "--tray" : NULL, NULL};
+    gboolean qt_tray = app->tray_requested && !app->tray;
+    const char *args[] = {app->window_path, qt_tray ? "--tray" : NULL,
+                          hidden ? "--background" : NULL, NULL};
     g_autoptr(GError) error = NULL;
     if (!process_start(&app->window, launcher, args, &error)) {
         g_printerr("T.A.R.S. : %s\n", error->message);
         app->exit_code = 1;
         g_main_loop_quit(app->loop);
     }
+}
+
+static void open_window(gpointer data)
+{
+    Assistant *app = data;
+    if (app->window.child)
+        window_send(app, "{\"open\":true}\n");
+    else
+        start_window(app, FALSE);
 }
 
 static void menu_exited(int code, gpointer data)
@@ -866,6 +872,13 @@ int main(int argc, char **argv)
 {
     g_set_prgname("tars");
     signal(SIGPIPE, SIG_IGN);
+    gboolean background = FALSE, tray_requested = FALSE;
+    for (int i = 1; i < argc; ++i) {
+        if (g_str_equal(argv[i], "--background"))
+            background = TRUE;
+        else if (g_str_equal(argv[i], "--tray"))
+            tray_requested = TRUE;
+    }
     const char *runtime = g_get_user_runtime_dir();
     g_autofree char *lock_path = g_build_filename(runtime, "tars-service.lock", NULL);
     g_autofree char *socket_path = g_build_filename(runtime, "tars.sock", NULL);
@@ -879,9 +892,9 @@ int main(int argc, char **argv)
     if (flock(lock, LOCK_EX | LOCK_NB) < 0) {
         int blocked = errno == EWOULDBLOCK;
         close(lock);
-        return blocked ? activate_running(address) : 1;
+        return blocked ? (background ? 0 : activate_running(address)) : 1;
     }
-    if (g_file_test(socket_path, G_FILE_TEST_EXISTS) && notify_instance(address)) {
+    if (!background && g_file_test(socket_path, G_FILE_TEST_EXISTS) && notify_instance(address)) {
         close(lock);
         return 0;
     }
@@ -918,11 +931,8 @@ int main(int argc, char **argv)
         .window = {.line = window_command, .exit = window_exited, .data = &app},
         .engine = {.line = engine_line, .exit = engine_exited, .data = &app},
         .menu = {.exit = menu_exited, .data = &app},
-        .next_speech_limit = MAX_SPEECH_LIMIT
+        .next_speech_limit = MAX_SPEECH_LIMIT, .tray_requested = tray_requested || background
     };
-    for (int i = 1; i < argc; ++i)
-        if (g_str_equal(argv[i], "--tray"))
-            app.tray_requested = TRUE;
     if (app.tray_requested) {
         g_autofree char *icon = g_build_filename(directory, "tray-icon.argb", NULL);
         app.tray = tray_start(icon, open_window, open_menu, &app);
@@ -934,7 +944,8 @@ int main(int argc, char **argv)
     g_signal_connect(server, "incoming", G_CALLBACK(activate_instance), &app);
     guint interrupt = g_unix_signal_add(SIGINT, quit_signal, loop);
     guint terminate = g_unix_signal_add(SIGTERM, quit_signal, loop);
-    open_window(&app);
+    if (!background || !app.tray)
+        start_window(&app, background);
     if (!app.exit_code)
         g_main_loop_run(loop);
     g_source_remove(interrupt);
