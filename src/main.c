@@ -30,8 +30,13 @@ enum { ENGINE_IDLE_MS = 120000, REQUEST_TIMEOUT_MS = 120000,
        ASR_STEP_BYTES = INPUT_RATE * 2 * 320 / 1000,
        ASR_LOOKAHEAD_BYTES = INPUT_RATE * 2 * 15 / 1000,
        PCM_BYTES_PER_MS = OUTPUT_RATE * 4 / 1000,
-       FIRST_SPEECH_LIMIT = 48, MAX_SPEECH_LIMIT = 192, ANSWER_SLOT = 2 };
+       FIRST_SPEECH_LIMIT = 48, MAX_SPEECH_LIMIT = 192,
+       ENGINE_SLOTS = 3, SLOT_CONTEXT = 4096, ANSWER_SLOT = 2, ANSWER_TOKENS = 768 };
 typedef enum { IDLE, RECORDING, TRANSCRIBING, RESPONDING, PLAYING } Phase;
+
+typedef struct {
+    char *question, *answer;
+} Exchange;
 
 typedef struct {
     GMainLoop *loop;
@@ -55,18 +60,28 @@ typedef struct {
     guint recording_timer, idle_timer, startup_timer, timeout;
     int port, progress, next_speech_limit, speech_chars;
     double rate;
-    guint prefilled, speech_received;
+    guint prefilled, speech_received, history_skip;
     gint64 speech_start, first_pcm;
     SpeechRange range;
     GString *engine_log, *answer_text, *events, *speech, *transcript;
     GByteArray *pending_pcm, *voice_chunk;
-    char *detail, *question, *previous_question, *previous_answer;
+    char *detail, *question;
+    GQueue history;
 } Assistant;
 
 static void start_engine(Assistant *app);
 static void transcribe(Assistant *app);
 static void reset(Assistant *app, const char *error);
 static void advance_speech(Assistant *app);
+static void check_answer_context(Assistant *app);
+
+static void exchange_free(gpointer data)
+{
+    Exchange *exchange = data;
+    g_free(exchange->question);
+    g_free(exchange->answer);
+    g_free(exchange);
+}
 
 static const char *localized(gboolean english, const char *fr, const char *en)
 {
@@ -114,8 +129,11 @@ static void status(Assistant *app, Status value, const char *detail, gboolean en
 
 static void publish_exchange(Assistant *app)
 {
-    g_autofree char *question = json_quote(app->previous_question);
-    g_autofree char *answer = json_quote(app->previous_answer);
+    const Exchange *exchange = g_queue_peek_tail(&app->history);
+    if (!exchange)
+        return;
+    g_autofree char *question = json_quote(exchange->question);
+    g_autofree char *answer = json_quote(exchange->answer);
     window_send(app, "{\"question\":%s,\"answer\":%s}\n", question, answer);
 }
 
@@ -246,21 +264,32 @@ static void engine_error(Assistant *app, const GError *error)
 }
 
 static char *completion(const char *instruction, const char *input, int tokens, int slot,
-                        gboolean stream)
+                        gboolean stream, const GList *history)
 {
     g_autofree char *system = json_quote(instruction);
-    return g_strdup_printf("{\"temperature\":0,\"max_tokens\":%d,\"id_slot\":%d,\"stream\":%s,"
-                           "\"timings_per_token\":%s,\"messages\":["
-                           "{\"role\":\"system\",\"content\":%s},{\"role\":\"user\",\"content\":%s}]}",
-                           tokens, slot, json_boolean(stream), json_boolean(stream), system, input);
+    GString *body = g_string_new(NULL);
+    g_string_append_printf(body, "{\"temperature\":0,\"max_tokens\":%d,\"id_slot\":%d,\"stream\":%s,"
+                           "\"timings_per_token\":%s,\"messages\":[{\"role\":\"system\",\"content\":%s}",
+                           tokens, slot, json_boolean(stream), json_boolean(stream), system);
+    for (const GList *turn = history; turn; turn = turn->next) {
+        const Exchange *exchange = turn->data;
+        g_autofree char *question = json_quote(exchange->question);
+        g_autofree char *answer = json_quote(exchange->answer);
+        g_string_append_printf(body, ",{\"role\":\"user\",\"content\":%s}"
+                               ",{\"role\":\"assistant\",\"content\":%s}", question, answer);
+    }
+    g_string_append_printf(body, ",{\"role\":\"user\",\"content\":%s}]}", input);
+    return g_string_free(body, FALSE);
 }
 
 static const char *answer_instruction(gboolean english)
 {
     return localized(english,
         "You are TARS, a local voice assistant. Answer in spoken French. Start with a direct sentence of at most eight words. "
+        "Use earlier messages to understand follow-up questions. "
         "Elaborate if useful. Flag important uncertainty and ask for essential details. No Markdown.",
         "You are TARS, a local voice assistant. Answer in spoken English. Start with a direct sentence of at most eight words. "
+        "Use earlier messages to understand follow-up questions. "
         "Elaborate if useful. Flag important uncertainty and ask for essential details. No Markdown.");
 }
 
@@ -276,7 +305,7 @@ static void warm_answer(Assistant *app, gboolean english)
         return;
     app->prefill_english = english;
     app->answer_cached = FALSE;
-    g_autofree char *body = completion(answer_instruction(english), "\"?\"", 1, ANSWER_SLOT, FALSE);
+    g_autofree char *body = completion(answer_instruction(english), "\"?\"", 1, ANSWER_SLOT, FALSE, NULL);
     post(app, &app->answer_prefill, "/v1/chat/completions", body, NULL, answer_prefill_done);
 }
 
@@ -320,7 +349,7 @@ static void transcribe(Assistant *app)
                                              "{\"data\":\"%s\",\"format\":\"wav\"}}]", wave);
     int tokens = CLAMP(32 + size / (INPUT_RATE * 2 / 8), 48, 256);
     const char *instruction = localized(app->request_english, "Perform ASR in French.", "Perform ASR in English.");
-    g_autofree char *body = completion(instruction, input, tokens, -1, FALSE);
+    g_autofree char *body = completion(instruction, input, tokens, -1, FALSE, NULL);
     post(app, &app->request, "/v1/chat/completions", body, receive_transcript, transcript_done);
     arm_timeout(app);
 }
@@ -491,14 +520,69 @@ static void answer_done(const GError *error, gpointer data)
     }
     app->answer_cached = TRUE;
     app->prefill_english = app->request_english;
-    g_free(app->previous_question);
-    g_free(app->previous_answer);
-    app->previous_question = g_strdup(app->question);
-    app->previous_answer = g_strdup(text);
+    for (guint i = 0; i < app->history_skip; ++i)
+        exchange_free(g_queue_pop_head(&app->history));
+    Exchange *exchange = g_new(Exchange, 1);
+    *exchange = (Exchange){g_steal_pointer(&app->question), g_strdup(text)};
+    g_queue_push_tail(&app->history, exchange);
     publish_exchange(app);
     g_strstrip(app->speech->str);
     g_string_set_size(app->speech, strlen(app->speech->str));
     advance_speech(app);
+}
+
+static char *answer_completion(Assistant *app)
+{
+    g_autofree char *input = json_quote(app->question);
+    return completion(answer_instruction(app->request_english), input, ANSWER_TOKENS, ANSWER_SLOT,
+                      TRUE, g_queue_peek_nth_link(&app->history, app->history_skip));
+}
+
+static gboolean receive_token_count(SoupMessage *message, const guint8 *bytes, gsize size, gpointer data)
+{
+    (void)message;
+    Assistant *app = data;
+    g_string_append_len(app->events, (const char *)bytes, size);
+    return app->events->len <= 4096;
+}
+
+static void token_count_done(const GError *error, gpointer data)
+{
+    Assistant *app = data;
+    if (error) {
+        engine_error(app, error);
+        return;
+    }
+    g_autoptr(json_object) json = json_tokener_parse(app->events->str);
+    g_string_truncate(app->events, 0);
+    json_object *count = json_object_object_get(json, "input_tokens");
+    int64_t tokens = json_object_get_int64(count);
+    if (!json_object_is_type(count, json_type_int) || tokens <= 0) {
+        reset(app, localized(app->english, "Impossible de mesurer le contexte de la conversation.",
+                             "Could not measure the conversation context."));
+        return;
+    }
+    // Leave room for the entire answer and the slot's final position.
+    if (tokens >= SLOT_CONTEXT - ANSWER_TOKENS) {
+        if (app->history_skip == app->history.length) {
+            reset(app, localized(app->english, "La question est trop longue. Essayez de la raccourcir.",
+                                 "The question is too long. Try shortening it."));
+        } else {
+            ++app->history_skip;
+            check_answer_context(app);
+        }
+        return;
+    }
+    g_autofree char *body = answer_completion(app);
+    post(app, &app->answer, "/v1/chat/completions", body, receive_answer, answer_done);
+    arm_timeout(app);
+}
+
+static void check_answer_context(Assistant *app)
+{
+    g_autofree char *body = answer_completion(app);
+    post(app, &app->answer, "/v1/chat/completions/input_tokens", body,
+         receive_token_count, token_count_done);
 }
 
 static void accept_transcript(Assistant *app, const char *text)
@@ -515,9 +599,8 @@ static void accept_transcript(Assistant *app, const char *text)
     app->rate = 0;
     publish_rate(app);
     status(app, STATUS_ANSWERING, NULL, FALSE);
-    g_autofree char *input = json_quote(text);
-    g_autofree char *body = completion(answer_instruction(app->request_english), input, 768, ANSWER_SLOT, TRUE);
-    post(app, &app->answer, "/v1/chat/completions", body, receive_answer, answer_done);
+    app->history_skip = 0;
+    check_answer_context(app);
     arm_timeout(app);
 }
 
@@ -711,12 +794,15 @@ static void start_engine(Assistant *app)
             g_subprocess_launcher_unsetenv(launcher, *name);
     }
     g_subprocess_launcher_setenv(launcher, "LLAMA_API_KEY", app->key, TRUE);
+    char context[16], slots[16];
+    g_snprintf(context, sizeof context, "%d", ENGINE_SLOTS * SLOT_CONTEXT);
+    g_snprintf(slots, sizeof slots, "%d", ENGINE_SLOTS);
     // Keep the text prompt checkpoint in slot 2 while speech uses the other slots.
     // Full SWA keeps the attention history available when restoring a checkpoint.
     const char *args[] = {app->engine_path, "-m", model_weights(app->model),
         "-mm", model_projector(app->model), "--host", "127.0.0.1", "--port", "0",
-        "--no-ui", "--no-warmup", "--reasoning", "off", "--temp", "0", "--parallel", "3",
-        "--ctx-size", "6144", "--swa-full", "--fit", "off",
+        "--no-ui", "--no-warmup", "--reasoning", "off", "--temp", "0", "--parallel", slots,
+        "--ctx-size", context, "--swa-full", "--fit", "off",
         "--n-gpu-layers", "0", "--no-repack", "--batch-size", "256",
         "--ubatch-size", "256", "--cache-ram", "0", "--threads-http", "3", NULL};
     g_autoptr(GError) error = NULL;
@@ -940,8 +1026,7 @@ static void free_app(Assistant *app)
     g_free(app->key);
     g_free(app->detail);
     g_free(app->question);
-    g_free(app->previous_question);
-    g_free(app->previous_answer);
+    g_queue_clear_full(&app->history, exchange_free);
     g_string_free(app->engine_log, TRUE);
     g_string_free(app->answer_text, TRUE);
     g_string_free(app->events, TRUE);

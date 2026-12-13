@@ -4,6 +4,8 @@
 
 T.A.R.S. is a local voice assistant for Linux X11. It uses [Liquid AI’s LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF) to transcribe your questions, generate answers, and read them aloud. Hold **Ctrl+Tab** to speak, then release it to send. Press it again to interrupt the response. The shortcut works even when the window is closed.
 
+Ask follow-up questions during the same app session. T.A.R.S. keeps recent completed exchanges in memory and drops the oldest ones as the model’s context fills. After two minutes of inactivity, it unloads the model. Your next question reloads the model and can still use those exchanges. Quitting the app clears the conversation.
+
 ## 1. Install the prerequisites
 
 Run these commands from the repository root on Linux Mint 22 or Ubuntu 24.04. AVX2 is required on x86-64.
@@ -32,7 +34,7 @@ On first launch, click **Télécharger le modèle** (**Download the model**) to 
 
 ## 3. Install T.A.R.S. in the application menu
 
-After building, stop the local copy with **Ctrl+C** if it is still running. Run this from the repository root to install T.A.R.S. for your user account. The installed app uses the model files in this checkout’s `models/` directory.
+After building, stop the local copy with **Ctrl+C** if it is still running. If T.A.R.S. is already running from the application menu, choose **Quit** in the tray before updating it. Run the same command for an initial install or an update. The installed app uses the model files in this checkout’s `models/` directory.
 
 ```sh
 cmake --install build --prefix "$PWD/build/desktop" && ./build/desktop/install.sh "$PWD/models"
